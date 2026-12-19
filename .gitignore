@@ -1,0 +1,8 @@
+.env
+backend/.env
+backend/venv/
+backend/__pycache__/
+*.db
+data/recordings_archive/
+node_modules/
+dist/

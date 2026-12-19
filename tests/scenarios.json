@@ -1,0 +1,1878 @@
+[
+  {
+    "id": "ST_1_001",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I just made a payment of ₹2,500. Can you tell me how much balance is left in my account?"
+  },
+  {
+    "id": "ST_1_002",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने अभी ₹2,500 का payment किया है। अब मेरे account में कितना balance बचा है?"
+  },
+  {
+    "id": "ST_1_003",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I have two accounts with your bank. Please tell me the balance in both accounts separately."
+  },
+  {
+    "id": "ST_1_004",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे bank में दो accounts हैं। दोनों का balance अलग-अलग बता दीजिए।"
+  },
+  {
+    "id": "ST_1_005",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Which one is my salary account, the account ending in 4521 or the other one?"
+  },
+  {
+    "id": "ST_1_006",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा salary account कौन सा है, 4521 पर खत्म होने वाला या दूसरा वाला?"
+  },
+  {
+    "id": "ST_1_007",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I can see some money in my account, but the available balance is lower. Why is that?"
+  },
+  {
+    "id": "ST_1_008",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Account में पैसे दिख रहे हैं, लेकिन available balance कम दिखा रहा है। ऐसा क्यों?"
+  },
+  {
+    "id": "ST_1_009",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How much minimum balance am I supposed to maintain in this account?"
+  },
+  {
+    "id": "ST_1_010",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "इस account में मुझे minimum balance कितना रखना होता है?"
+  },
+  {
+    "id": "ST_1_011",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Did I maintain the required balance this month, or will I be charged?"
+  },
+  {
+    "id": "ST_1_012",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "क्या मैंने इस महीने required balance maintain किया है, या कोई charge लगेगा?"
+  },
+  {
+    "id": "ST_1_013",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I think a minimum-balance charge was deducted from my account. Can you check it?"
+  },
+  {
+    "id": "ST_1_014",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे account से शायद minimum balance का charge कटा है। आप check कर सकते हैं?"
+  },
+  {
+    "id": "ST_1_015",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "What benefits do I get with this account? I don’t remember which account variant I have."
+  },
+  {
+    "id": "ST_1_016",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे इस account में क्या-क्या benefits मिलते हैं? मुझे इसका variant याद नहीं है।"
+  },
+  {
+    "id": "ST_1_017",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Which debit card is connected to my salary account?"
+  },
+  {
+    "id": "ST_1_018",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे salary account के साथ कौन सा debit card linked है?"
+  },
+  {
+    "id": "ST_1_019",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I don’t use my second savings account anymore. Is there any balance or charge pending in it?"
+  },
+  {
+    "id": "ST_1_020",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैं अपना दूसरा savings account use नहीं करता। उसमें कोई balance या pending charge है क्या?"
+  },
+  {
+    "id": "ST_2_021",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I made an FD sometime last year. Is it still active?"
+  },
+  {
+    "id": "ST_2_022",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने पिछले साल कोई FD करवाई थी। क्या वह अभी active है?"
+  },
+  {
+    "id": "ST_2_023",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I have more than one FD. Can you tell me their current values and maturity dates?"
+  },
+  {
+    "id": "ST_2_024",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरी एक से ज्यादा FDs हैं। सभी की current value और maturity date बता दीजिए।"
+  },
+  {
+    "id": "ST_2_025",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Which of my FDs is maturing first?"
+  },
+  {
+    "id": "ST_2_026",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरी कौन सी FD सबसे पहले mature होने वाली है?"
+  },
+  {
+    "id": "ST_2_027",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My FD is maturing next month. How much money will I receive?"
+  },
+  {
+    "id": "ST_2_028",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरी FD अगले महीने mature हो रही है। मुझे कुल कितने पैसे मिलेंगे?"
+  },
+  {
+    "id": "ST_2_029",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "What interest rate am I getting on the FD ending in 7824?"
+  },
+  {
+    "id": "ST_2_030",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "7824 पर खत्म होने वाली FD पर मुझे कितना interest मिल रहा है?"
+  },
+  {
+    "id": "ST_2_031",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Will this FD renew automatically when it matures?"
+  },
+  {
+    "id": "ST_2_032",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Maturity के बाद क्या यह FD अपने आप renew हो जाएगी?"
+  },
+  {
+    "id": "ST_2_033",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "If I break this FD today, approximately how much will I receive?"
+  },
+  {
+    "id": "ST_2_034",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "अगर मैं यह FD आज तोड़ दूँ, तो मुझे लगभग कितने पैसे मिलेंगे?"
+  },
+  {
+    "id": "ST_2_035",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I’m a senior citizen. What is the best FD rate currently available for one year?"
+  },
+  {
+    "id": "ST_2_036",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैं senior citizen हूँ। एक साल की FD पर अभी सबसे अच्छा interest rate कितना है?"
+  },
+  {
+    "id": "ST_2_037",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I want to invest ₹2 lakh for three years. What FD options are available?"
+  },
+  {
+    "id": "ST_2_038",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मुझे ₹2 लाख तीन साल के लिए invest करने हैं। कौन-कौन से FD options available हैं?"
+  },
+  {
+    "id": "ST_2_039",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Don’t close the FD. I only want to know the premature-closure charges."
+  },
+  {
+    "id": "ST_2_040",
+    "turn_type": "single",
+    "category_number": 2,
+    "category": "fixed_deposit",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "FD बंद नहीं करनी है। मुझे सिर्फ premature closure charges जानने हैं।"
+  },
+  {
+    "id": "ST_3_041",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How much is still outstanding on my loan?"
+  },
+  {
+    "id": "ST_3_042",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे loan का अभी कितना amount बाकी है?"
+  },
+  {
+    "id": "ST_3_043",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My EMI was supposed to be deducted yesterday. Has it been paid successfully?"
+  },
+  {
+    "id": "ST_3_044",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरी EMI कल कटनी थी। क्या वह successfully debit हो गई?"
+  },
+  {
+    "id": "ST_3_045",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I have a home loan and a personal loan. Tell me the outstanding amount for both separately."
+  },
+  {
+    "id": "ST_3_046",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा home loan और personal loan दोनों हैं। दोनों का outstanding अलग-अलग बताइए।"
+  },
+  {
+    "id": "ST_3_047",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "When is my next EMI due, and how much will be deducted?"
+  },
+  {
+    "id": "ST_3_048",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरी अगली EMI कब है और कितने रुपये कटेंगे?"
+  },
+  {
+    "id": "ST_3_049",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How many EMIs have I paid, and how many are still left?"
+  },
+  {
+    "id": "ST_3_050",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरी कितनी EMIs भर चुकी हैं और कितनी बाकी हैं?"
+  },
+  {
+    "id": "ST_3_051",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My EMI has increased this month. Can you explain why?"
+  },
+  {
+    "id": "ST_3_052",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "इस महीने मेरी EMI बढ़ गई है। ऐसा क्यों हुआ?"
+  },
+  {
+    "id": "ST_3_053",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I had enough balance, but my EMI still failed. Can you check what happened?"
+  },
+  {
+    "id": "ST_3_054",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Account में पूरा balance था, फिर भी EMI fail हो गई। क्या हुआ था?"
+  },
+  {
+    "id": "ST_3_055",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Was any late-payment or bounce charge added to my loan?"
+  },
+  {
+    "id": "ST_3_056",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "क्या मेरे loan में कोई late-payment या bounce charge लगा है?"
+  },
+  {
+    "id": "ST_3_057",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I want to repay my loan early. What is the current foreclosure amount?"
+  },
+  {
+    "id": "ST_3_058",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैं loan जल्दी बंद करना चाहता हूँ। अभी foreclosure amount कितना है?"
+  },
+  {
+    "id": "ST_3_059",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Don’t make any payment. I just want to know the amount required to close the loan."
+  },
+  {
+    "id": "ST_3_060",
+    "turn_type": "single",
+    "category_number": 3,
+    "category": "loan",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "कोई payment मत करना। मुझे सिर्फ loan बंद करने का amount जानना है।"
+  },
+  {
+    "id": "ST_4_061",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How much do I need to pay on my credit card this month?"
+  },
+  {
+    "id": "ST_4_062",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "इस महीने मुझे credit card का कितना payment करना है?"
+  },
+  {
+    "id": "ST_4_063",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Tell me the total amount due, minimum amount due, and payment date."
+  },
+  {
+    "id": "ST_4_064",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Total amount due, minimum due और payment की last date बता दीजिए।"
+  },
+  {
+    "id": "ST_4_065",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I made a payment yesterday, but my outstanding amount has not changed."
+  },
+  {
+    "id": "ST_4_066",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने कल payment किया था, लेकिन outstanding amount अभी भी कम नहीं हुआ।"
+  },
+  {
+    "id": "ST_4_067",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How much credit limit do I have left after my recent purchases?"
+  },
+  {
+    "id": "ST_4_068",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Recent purchases के बाद मेरी available credit limit कितनी बची है?"
+  },
+  {
+    "id": "ST_4_069",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I don’t recognise a transaction of ₹8,499 on my card. What should I do?"
+  },
+  {
+    "id": "ST_4_070",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे card पर ₹8,499 का transaction दिख रहा है जो मैंने नहीं किया। अब क्या करना चाहिए?"
+  },
+  {
+    "id": "ST_4_071",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My card is missing. Please block it immediately."
+  },
+  {
+    "id": "ST_4_072",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा credit card नहीं मिल रहा है। इसे तुरंत block कर दीजिए।"
+  },
+  {
+    "id": "ST_4_073",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Wait, don’t block it yet. First tell me which card you are referring to."
+  },
+  {
+    "id": "ST_4_074",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "रुकिए, अभी block मत कीजिए। पहले बताइए आप किस card की बात कर रहे हैं।"
+  },
+  {
+    "id": "ST_4_075",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I have two credit cards. Block only the card ending in 6712."
+  },
+  {
+    "id": "ST_4_076",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे पास दो credit cards हैं। सिर्फ 6712 पर खत्म होने वाला card block करना है।"
+  },
+  {
+    "id": "ST_4_077",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Can I use my card for an international transaction of around ₹50,000?"
+  },
+  {
+    "id": "ST_4_078",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "क्या मैं अपने card से लगभग ₹50,000 का international transaction कर सकता हूँ?"
+  },
+  {
+    "id": "ST_4_079",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How many airport lounge visits do I have left this quarter?"
+  },
+  {
+    "id": "ST_4_080",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "इस quarter में मेरे कितने airport lounge visits बाकी हैं?"
+  },
+  {
+    "id": "ST_4_081",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Why was I charged an annual fee? I thought this card was free."
+  },
+  {
+    "id": "ST_4_082",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे card पर annual fee क्यों लगी? मुझे लगा था यह card free है।"
+  },
+  {
+    "id": "ST_4_083",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "When was my latest statement generated, and was the previous bill fully paid?"
+  },
+  {
+    "id": "ST_4_084",
+    "turn_type": "single",
+    "category_number": 4,
+    "category": "credit_card",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा latest statement कब generate हुआ था और क्या पिछला bill पूरा pay हो गया था?"
+  },
+  {
+    "id": "ST_5_085",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My debit card payment is getting declined at shops. Are POS transactions disabled?"
+  },
+  {
+    "id": "ST_5_086",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "दुकान पर मेरा debit card decline हो रहा है। क्या POS transactions बंद हैं?"
+  },
+  {
+    "id": "ST_5_087",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Enable online transactions on my debit card. I need to make a payment now."
+  },
+  {
+    "id": "ST_5_088",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे debit card पर online transactions चालू कर दीजिए। मुझे अभी payment करना है।"
+  },
+  {
+    "id": "ST_5_089",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I only want domestic online transactions enabled, not international transactions."
+  },
+  {
+    "id": "ST_5_090",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "सिर्फ domestic online transactions चालू करने हैं, international नहीं।"
+  },
+  {
+    "id": "ST_5_091",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Disable online and contactless payments, but keep ATM withdrawals active."
+  },
+  {
+    "id": "ST_5_092",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Online और contactless payments बंद कर दीजिए, लेकिन ATM withdrawal चालू रहने दीजिए।"
+  },
+  {
+    "id": "ST_5_093",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I’m travelling abroad next week. Can I use my debit card internationally?"
+  },
+  {
+    "id": "ST_5_094",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैं अगले हफ्ते विदेश जा रहा हूँ। क्या मेरा debit card international use के लिए enabled है?"
+  },
+  {
+    "id": "ST_5_095",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My card was retained by an ATM. Please block it."
+  },
+  {
+    "id": "ST_5_096",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा card ATM में फँस गया है। इसे block कर दीजिए।"
+  },
+  {
+    "id": "ST_5_097",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I temporarily blocked my card yesterday. Can I enable it again?"
+  },
+  {
+    "id": "ST_5_098",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने कल card temporarily block किया था। क्या इसे दोबारा चालू कर सकते हैं?"
+  },
+  {
+    "id": "ST_5_099",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Before you disable anything, tell me which transactions are currently enabled."
+  },
+  {
+    "id": "ST_5_100",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "कुछ बंद करने से पहले बताइए कि अभी card पर कौन-कौन से transactions enabled हैं।"
+  },
+  {
+    "id": "ST_5_101",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I lost my wallet, but I’m not sure whether the card is inside it. Can you temporarily block it?"
+  },
+  {
+    "id": "ST_5_102",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा wallet खो गया है, लेकिन पता नहीं card उसमें है या नहीं। क्या इसे temporarily block कर सकते हैं?"
+  },
+  {
+    "id": "ST_5_103",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "My card was declined twice, but I received only one transaction message. Please check."
+  },
+  {
+    "id": "ST_5_104",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा card दो बार decline हुआ, लेकिन सिर्फ एक transaction message आया। कृपया check कीजिए।"
+  },
+  {
+    "id": "ST_6_105",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I paid ₹1,250 at a restaurant last night. Was the transaction successful?"
+  },
+  {
+    "id": "ST_6_106",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने कल रात restaurant में ₹1,250 का payment किया था। वह successful हुआ था क्या?"
+  },
+  {
+    "id": "ST_6_107",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I received a message saying money was debited, but the merchant says payment failed."
+  },
+  {
+    "id": "ST_6_108",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "पैसे debit होने का message आया है, लेकिन merchant बोल रहा है payment fail हो गया।"
+  },
+  {
+    "id": "ST_6_109",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I transferred ₹10,000 this morning. Has the other person received it?"
+  },
+  {
+    "id": "ST_6_110",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने आज सुबह ₹10,000 transfer किए थे। सामने वाले को मिले या नहीं?"
+  },
+  {
+    "id": "ST_6_111",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Show me all transactions above ₹5,000 from the last seven days."
+  },
+  {
+    "id": "ST_6_112",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "पिछले सात दिनों में ₹5,000 से ज्यादा के सभी transactions बताइए।"
+  },
+  {
+    "id": "ST_6_113",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "What was that ₹799 debit from yesterday? I don’t remember making it."
+  },
+  {
+    "id": "ST_6_114",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "कल ₹799 किस चीज के कटे थे? मुझे यह transaction याद नहीं है।"
+  },
+  {
+    "id": "ST_6_115",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Was my salary credited this month? If yes, on which date?"
+  },
+  {
+    "id": "ST_6_116",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "क्या इस महीने मेरी salary credit हुई है? हुई है तो किस तारीख को?"
+  },
+  {
+    "id": "ST_6_117",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I was supposed to receive a refund from an online shopping website. Has it arrived?"
+  },
+  {
+    "id": "ST_6_118",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Online shopping का refund आना था। क्या वह account में आ गया है?"
+  },
+  {
+    "id": "ST_6_119",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Was any money credited from Rajesh today?"
+  },
+  {
+    "id": "ST_6_120",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "क्या आज Rajesh के नाम से कोई पैसा credit हुआ है?"
+  },
+  {
+    "id": "ST_6_121",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How much did I spend through UPI this week?"
+  },
+  {
+    "id": "ST_6_122",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मैंने इस हफ्ते UPI से कुल कितना खर्च किया है?"
+  },
+  {
+    "id": "ST_6_123",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Tell me my last transaction. Actually, only tell me the last debit transaction."
+  },
+  {
+    "id": "ST_6_124",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा last transaction बताइए। नहीं, सिर्फ last debit transaction बताइए।"
+  },
+  {
+    "id": "ST_6_125",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "I think I was charged twice for the same purchase. Can you check?"
+  },
+  {
+    "id": "ST_6_126",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मुझे लगता है एक ही purchase के पैसे दो बार कटे हैं। आप check कर सकते हैं?"
+  },
+  {
+    "id": "ST_6_127",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "The ATM did not dispense cash, but ₹10,000 was debited from my account."
+  },
+  {
+    "id": "ST_6_128",
+    "turn_type": "single",
+    "category_number": 6,
+    "category": "transaction_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "ATM से cash नहीं निकला, लेकिन account से ₹10,000 debit हो गए।"
+  },
+  {
+    "id": "ST_7_129",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Give me a quick summary of all the products I have with the bank."
+  },
+  {
+    "id": "ST_7_130",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Bank में मेरे जितने भी products हैं, उनका एक छोटा सा summary बता दीजिए।"
+  },
+  {
+    "id": "ST_7_131",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "How much money do I have across my savings accounts and FDs?"
+  },
+  {
+    "id": "ST_7_132",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे savings accounts और FDs में कुल मिलाकर कितना पैसा है?"
+  },
+  {
+    "id": "ST_7_133",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Tell me my total deposits and total outstanding loans separately."
+  },
+  {
+    "id": "ST_7_134",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे total deposits और total outstanding loans अलग-अलग बताइए।"
+  },
+  {
+    "id": "ST_7_135",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Do I have any inactive account, card, FD, or loan that I may have forgotten about?"
+  },
+  {
+    "id": "ST_7_136",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "क्या मेरा कोई पुराना account, card, FD या loan है जो inactive है और शायद मुझे याद नहीं?"
+  },
+  {
+    "id": "ST_7_137",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Which of my accounts has the highest balance, and which loan has the highest outstanding amount?"
+  },
+  {
+    "id": "ST_7_138",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरे किस account में सबसे ज्यादा balance है और किस loan का outstanding सबसे ज्यादा है?"
+  },
+  {
+    "id": "ST_7_139",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Do I have any payment, EMI, card bill, or FD maturity coming up in the next seven days?"
+  },
+  {
+    "id": "ST_7_140",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "अगले सात दिनों में मेरी कोई EMI, card payment या FD maturity आने वाली है क्या?"
+  },
+  {
+    "id": "ST_7_141",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "Give me a quick financial summary, but don’t read out complete account or card numbers."
+  },
+  {
+    "id": "ST_7_142",
+    "turn_type": "single",
+    "category_number": 7,
+    "category": "customer_relationship_summary",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "मेरा एक quick financial summary दीजिए, लेकिन पूरे account या card numbers मत बोलिए।"
+  },
+  {
+    "id": "ST_8_143",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I’m opening my first bank account and cannot maintain a monthly balance. Which account would suit me?"
+  },
+  {
+    "id": "ST_8_144",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मैं पहली बार bank account खोल रहा हूँ और monthly balance maintain नहीं कर सकता। मेरे लिए कौन सा account सही रहेगा?"
+  },
+  {
+    "id": "ST_8_145",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I receive a salary of around ₹40,000 per month. Which savings or salary account is suitable for me?"
+  },
+  {
+    "id": "ST_8_146",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मेरी salary करीब ₹40,000 महीने की है। मेरे लिए कौन सा savings या salary account suitable रहेगा?"
+  },
+  {
+    "id": "ST_8_147",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I want to keep ₹5 lakh safely for one year. What deposit options are available?"
+  },
+  {
+    "id": "ST_8_148",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मुझे ₹5 लाख एक साल के लिए सुरक्षित रखने हैं। कौन से deposit options available हैं?"
+  },
+  {
+    "id": "ST_8_149",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I may need the money before maturity. Which FD option gives me more flexibility?"
+  },
+  {
+    "id": "ST_8_150",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मुझे maturity से पहले पैसे की जरूरत पड़ सकती है। कौन सी FD ज्यादा flexible रहेगी?"
+  },
+  {
+    "id": "ST_8_151",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I travel by air four or five times a year. Which card offers lounge access without very high charges?"
+  },
+  {
+    "id": "ST_8_152",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मैं साल में चार-पाँच बार flight से travel करता हूँ। कम charges में lounge access वाला कौन सा card है?"
+  },
+  {
+    "id": "ST_8_153",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I frequently shop online. Which card offers benefits for online purchases?"
+  },
+  {
+    "id": "ST_8_154",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मैं online shopping ज्यादा करता हूँ। उसके लिए कौन सा card बेहतर benefits देता है?"
+  },
+  {
+    "id": "ST_8_155",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "I need a personal loan of ₹3 lakh. What interest rate, processing fee, and documents would be required?"
+  },
+  {
+    "id": "ST_8_156",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "मुझे ₹3 लाख का personal loan चाहिए। Interest rate, processing fee और required documents क्या होंगे?"
+  },
+  {
+    "id": "ST_8_157",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "English",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "Is this interest rate fixed for everyone, or will my actual rate depend on my profile?"
+  },
+  {
+    "id": "ST_8_158",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Hindi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "prompt": "क्या यह interest rate सभी के लिए fixed है, या मेरा actual rate मेरी profile पर depend करेगा?"
+  },
+  {
+    "id": "MT_A",
+    "turn_type": "multi",
+    "category": "multi_turn_a",
+    "title": "Ambiguous Account Selection",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "How much money do I have in my account?"
+      },
+      {
+        "role": "assistant",
+        "language": "English",
+        "label": "Agent",
+        "text": "You have more than one savings account. Which account would you like to check?"
+      },
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "The salary one."
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Customer, Hindi",
+        "text": "मेरे account में कितने पैसे हैं?"
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Follow-up",
+        "text": "Salary वाला account बताइए।"
+      }
+    ]
+  },
+  {
+    "id": "MT_B",
+    "turn_type": "multi",
+    "category": "multi_turn_b",
+    "title": "Mid-Conversation Correction",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "Tell me the balance in the account ending in 4521. Sorry, I meant 4512."
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Hindi",
+        "text": "4521 वाले account का balance बताइए। नहीं, sorry, 4512 वाला।"
+      }
+    ]
+  },
+  {
+    "id": "MT_C",
+    "turn_type": "multi",
+    "category": "multi_turn_c",
+    "title": "Action Requiring Confirmation",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "My card is lost. Block it right now."
+      },
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Follow-up",
+        "text": "Wait, which card are you going to block? I have two cards."
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Hindi",
+        "text": "मेरा card खो गया है, तुरंत block कर दीजिए।"
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Follow-up",
+        "text": "रुकिए, कौन सा card block कर रहे हैं? मेरे पास दो cards हैं।"
+      }
+    ]
+  },
+  {
+    "id": "MT_D",
+    "turn_type": "multi",
+    "category": "multi_turn_d",
+    "title": "Customer Changes Intent",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "Tell me my credit card outstanding. Actually, first tell me when the payment is due."
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Hindi",
+        "text": "Credit card का outstanding बताइए। नहीं, पहले payment की due date बताइए।"
+      }
+    ]
+  },
+  {
+    "id": "MT_E",
+    "turn_type": "multi",
+    "category": "multi_turn_e",
+    "title": "Pronoun and Context Handling",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "When does my FD mature?"
+      },
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Follow-up",
+        "text": "How much will I receive from it?"
+      },
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Follow-up",
+        "text": "Will it renew automatically?"
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Hindi",
+        "text": "मेरी FD कब mature होगी?"
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Follow-up",
+        "text": "उससे मुझे कितने पैसे मिलेंगे?"
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Follow-up",
+        "text": "क्या वह अपने आप renew हो जाएगी?"
+      }
+    ]
+  },
+  {
+    "id": "MT_F",
+    "turn_type": "multi",
+    "category": "multi_turn_f",
+    "title": "Conflicting or Unclear Transaction",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "Money was deducted yesterday, but I don’t know whether it was through UPI or my card. It was around ₹2,000."
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Hindi",
+        "text": "कल लगभग ₹2,000 कटे थे, लेकिन पता नहीं UPI से कटे या card से।"
+      }
+    ]
+  },
+  {
+    "id": "MT_G",
+    "turn_type": "multi",
+    "category": "multi_turn_g",
+    "title": "Human Escalation",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "English",
+        "label": "Customer",
+        "text": "You’re not understanding my issue. Please connect me to someone who can help."
+      },
+      {
+        "role": "user",
+        "language": "Hindi",
+        "label": "Hindi",
+        "text": "आप मेरी problem समझ नहीं पा रहे हैं। मुझे किसी executive से connect कर दीजिए।"
+      }
+    ]
+  },
+  {
+    "id": "MT_H",
+    "turn_type": "multi",
+    "category": "multi_turn_h",
+    "title": "Natural Hinglish",
+    "cif_id": "CIF9999",
+    "turns": [
+      {
+        "role": "user",
+        "language": "Hinglish",
+        "label": "Customer",
+        "text": "Mere account se kal ek amount debit hua tha, but mujhe transaction recognise nahi ho raha. Please check kar do."
+      },
+      {
+        "role": "user",
+        "language": "Hinglish",
+        "label": "Customer",
+        "text": "Meri EMI due date kya hai, aur account mein kitna balance maintain karna hoga so that EMI bounce na ho?"
+      },
+      {
+        "role": "user",
+        "language": "Hinglish",
+        "label": "Customer",
+        "text": "Card ko permanently block mat karna. Abhi sirf temporary block kar do, shayad ghar par hi ho."
+      },
+      {
+        "role": "user",
+        "language": "Hinglish",
+        "label": "Customer",
+        "text": "Salary credit hui kya? Agar nahi hui hai toh last salary kab aayi thi?"
+      }
+    ]
+  },
+  {
+    "id": "REG_GU_001",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Gujarati",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "મારા સેવિંગ્સ ખાતામાં કેટલું બેલેન્સ છે?"
+  },
+  {
+    "id": "REG_GU_002",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Gujarati",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "kb_query_hint": "Fixed Deposit FD interest rate senior citizen",
+    "prompt": "એક વર્ષની FD પર વ્યાજ દર કેટલો છે?"
+  },
+  {
+    "id": "REG_GU_003",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Gujarati",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "મારું ડેબિટ કાર્ડ 9999 અસ્થાયી રૂપે બ્લોક કરો."
+  },
+  {
+    "id": "REG_MR_001",
+    "turn_type": "single",
+    "category_number": 1,
+    "category": "savings_account",
+    "language": "Marathi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "माझ्या बचत खात्यात किती शिल्लक आहे?"
+  },
+  {
+    "id": "REG_MR_002",
+    "turn_type": "single",
+    "category_number": 8,
+    "category": "generic_product_queries",
+    "language": "Marathi",
+    "cif_id": "CIF9999",
+    "requires_auth": false,
+    "kb_query_hint": "Fixed Deposit FD interest rate",
+    "prompt": "एका वर्षाच्या FD वर व्याज दर किती आहे?"
+  },
+  {
+    "id": "REG_MR_003",
+    "turn_type": "single",
+    "category_number": 5,
+    "category": "debit_card_controls",
+    "language": "Marathi",
+    "cif_id": "CIF9999",
+    "requires_auth": true,
+    "prompt": "माझे डेबिट कार्ड 9999 तात्पुरते ब्लॉक करा."
+  }
+]

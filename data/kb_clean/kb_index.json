@@ -1,0 +1,36 @@
+{
+  "effective_date": "23rd April 2026",
+  "sources": [
+    {
+      "source_file": "Assets_KB.docx",
+      "clean_file": "assets_kb.json"
+    },
+    {
+      "source_file": "CASA+TD KB.docx",
+      "clean_file": "casa_td_kb.json"
+    },
+    {
+      "source_file": "MF HI LI 3IN1 KB.docx",
+      "clean_file": "mf_hi_li_3in1_kb.json"
+    },
+    {
+      "source_file": "rates-at-a-glance_23rdApr'2026 - Copy.pdf",
+      "clean_file": "rates_at_a_glance_23rdapr_2026_copy.json"
+    }
+  ],
+  "advisory_thresholds": {
+    "idle_savings_min_balance": 100000,
+    "fd_maturity_alert_days": 30,
+    "emi_due_alert_days": 7,
+    "cc_due_alert_days": 7
+  },
+  "official_highlights": {
+    "best_fd_regular_pct": 7.5,
+    "best_fd_senior_pct": 7.75,
+    "fd_renewal_options": [
+      "Auto-renew principal and interest",
+      "Auto-renew principal only (credit interest to linked savings account)",
+      "Credit full maturity proceeds to linked savings account"
+    ]
+  }
+}

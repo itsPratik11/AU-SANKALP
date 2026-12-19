@@ -1,0 +1,65 @@
+{
+  "total_scenarios": 172,
+  "single_turn_count": 164,
+  "multi_turn_count": 8,
+  "passed_scenarios": 172,
+  "accuracy_pct": 100.0,
+  "guard_compliance_pct": 100.0,
+  "avg_rag_latency_ms": 5.76,
+  "max_rag_latency_ms": 8.65,
+  "avg_latency_ms": 56.049,
+  "p95_latency_ms": 71.627,
+  "language_breakdown": {
+    "English": {
+      "total": 90,
+      "passed": 90,
+      "pass_pct": 100.0
+    },
+    "Gujarati": {
+      "total": 3,
+      "passed": 3,
+      "pass_pct": 100.0
+    },
+    "Hindi": {
+      "total": 90,
+      "passed": 90,
+      "pass_pct": 100.0
+    },
+    "Hinglish": {
+      "total": 4,
+      "passed": 4,
+      "pass_pct": 100.0
+    },
+    "Marathi": {
+      "total": 3,
+      "passed": 3,
+      "pass_pct": 100.0
+    }
+  },
+  "encryption_mode": "fernet-field-level",
+  "security_checks": {
+    "encryption_at_rest": true,
+    "zero_leak_redaction": true,
+    "otp_lockout_and_secondary_auth": true,
+    "spoken_digit_normalizer": true,
+    "encrypted_transcript_db": true
+  },
+  "kb_trap_checks": {
+    "post_auth_minimal_greeting": true,
+    "savings_slab_trap": true,
+    "fd_tenure_boundary_trap": true,
+    "variant_isolation_royale_amb": true,
+    "discontinued_and_disclaimer_traps": true,
+    "negative_action_abort": true,
+    "direct_cif_login_no_otp": true,
+    "unknown_cif_otp_fallback": true,
+    "no_repeated_otp_post_auth": true,
+    "wrong_mobile_offer_new_account": true,
+    "post_login_credential_protection": true,
+    "ask_first_escalation_policy": true,
+    "auto_call_end_goodbye_and_inactivity": true,
+    "noise_retry_and_poor_audio_end": true,
+    "hindi_call_regression_fixes": true
+  },
+  "failures": []
+}
