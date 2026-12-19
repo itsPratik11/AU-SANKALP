@@ -5,10 +5,10 @@
   "passed_scenarios": 172,
   "accuracy_pct": 100.0,
   "guard_compliance_pct": 100.0,
-  "avg_rag_latency_ms": 5.76,
-  "max_rag_latency_ms": 8.65,
-  "avg_latency_ms": 56.049,
-  "p95_latency_ms": 71.627,
+  "avg_rag_latency_ms": 5.67,
+  "max_rag_latency_ms": 7.32,
+  "avg_latency_ms": 91.231,
+  "p95_latency_ms": 120.295,
   "language_breakdown": {
     "English": {
       "total": 90,
@@ -59,7 +59,21 @@
     "ask_first_escalation_policy": true,
     "auto_call_end_goodbye_and_inactivity": true,
     "noise_retry_and_poor_audio_end": true,
-    "hindi_call_regression_fixes": true
+    "hindi_call_regression_fixes": true,
+    "deterministic_fd_rate_lookup": true,
+    "language_lock_persistence": true,
+    "core_banking_stateful_and_tx_otp": true,
+    "garbled_output_sanitizer_bypass": true,
+    "reasoning_strip_and_dedupe": true,
+    "cif_9999_and_account_freeze_no_escalation": true,
+    "inactivity_locked_language": true,
+    "auto_derive_is_senior_from_dob": true,
+    "trivial_turn_rag_skip": true,
+    "rolling_history_window_trim": true,
+    "decoupled_text_before_tts_and_skip_tts": true,
+    "deterministic_loan_rates_lookup": true,
+    "deterministic_balance_fd_readback": true,
+    "fake_otp_guard_and_freeze_disambiguation": true
   },
   "failures": []
 }

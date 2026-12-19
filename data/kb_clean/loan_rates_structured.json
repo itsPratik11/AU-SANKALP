@@ -1,0 +1,179 @@
+{
+  "source_file": "rates-at-a-glance_23rdApr'2026 - Copy.pdf",
+  "effective_from": "23rd April 2026",
+  "product": "AU Small Finance Bank Loans — Rate of Interest & Processing Charges",
+  "pages": [3, 4],
+  "notes": "Published maximum/cap interest rates and processing charges from Pages 3-4 of rates-at-a-glance_23rdApr'2026 - Copy.pdf.",
+  "loans": [
+    {
+      "id": "housing_loan_lap",
+      "category": "Housing Loan",
+      "name": "Housing Loan / Loan Against Property (LAP)",
+      "keywords": ["home loan", "home loans", "housing loan", "housing loans", "lap", "loan against property", "property loan", "ghar", "homeloan"],
+      "interest_rate": "Up to 22%",
+      "processing_fee": "Up to 2%",
+      "loan_amount_range": "HL: Rs. 2 lakhs to 500 lakhs; LAP: Rs. 2 lakhs to 100 lakhs",
+      "tenure_categories": "Floating & Fixed (Up to 5 years, >5 to 10 years, >10 years)"
+    },
+    {
+      "id": "personal_loan",
+      "category": "Personal Loan",
+      "name": "Personal Loan",
+      "keywords": ["personal loan", "personal loans", "pl"],
+      "interest_rate": "Up to 30% p.a.",
+      "processing_fee": "Up to 4% of loan amount subject to a minimum of Rs 2000/-"
+    },
+    {
+      "id": "consumer_durable_loan",
+      "category": "Personal Loan",
+      "name": "Consumer Durable Loan",
+      "keywords": ["consumer durable", "durable loan", "appliance loan"],
+      "interest_rate": "Up to 40%",
+      "processing_fee": "As Applicable"
+    },
+    {
+      "id": "two_wheeler_new",
+      "category": "Vehicle Loan",
+      "name": "Two Wheeler Loan (New)",
+      "keywords": ["two wheeler new", "two wheeler", "bike loan", "scooter loan", "2 wheeler"],
+      "interest_rate": "Up to 28%",
+      "processing_fee": "Up to 4% of Loan Amount"
+    },
+    {
+      "id": "two_wheeler_used",
+      "category": "Vehicle Loan",
+      "name": "Two Wheeler Loan (Used)",
+      "keywords": ["two wheeler used", "used bike", "used scooter"],
+      "interest_rate": "Up to 28%",
+      "processing_fee": "Up to 4% of Loan Amount"
+    },
+    {
+      "id": "three_wheeler_new",
+      "category": "Vehicle Loan",
+      "name": "Three Wheeler Loan (New)",
+      "keywords": ["three wheeler new", "three wheeler", "auto loan", "3 wheeler"],
+      "interest_rate": "Up to 25%",
+      "processing_fee": "Up to 2% of Loan Amount"
+    },
+    {
+      "id": "three_wheeler_used",
+      "category": "Vehicle Loan",
+      "name": "Three Wheeler Loan (Used)",
+      "keywords": ["three wheeler used", "used three wheeler", "used auto"],
+      "interest_rate": "Up to 28%",
+      "processing_fee": "Up to 3% of Loan Amount"
+    },
+    {
+      "id": "car_new",
+      "category": "Vehicle Loan",
+      "name": "Car Loan (New)",
+      "keywords": ["car new", "new car", "car loan", "car loans", "auto loan", "vehicle loan"],
+      "interest_rate": "Up to 17%",
+      "processing_fee": "Up to 2% of Loan Amount"
+    },
+    {
+      "id": "car_used",
+      "category": "Vehicle Loan",
+      "name": "Car Loan (Used)",
+      "keywords": ["car used", "used car", "second hand car", "pre-owned car"],
+      "interest_rate": "Up to 26%",
+      "processing_fee": "Up to 3% of Loan Amount"
+    },
+    {
+      "id": "commercial_vehicle_new",
+      "category": "Vehicle Loan",
+      "name": "Commercial Vehicle & Construction Equipment (New)",
+      "keywords": ["commercial vehicle new", "commercial vehicle", "construction equipment", "cv loan"],
+      "interest_rate": "Up to 18%",
+      "processing_fee": "Up to 2% of Loan Amount"
+    },
+    {
+      "id": "commercial_vehicle_used",
+      "category": "Vehicle Loan",
+      "name": "Commercial Vehicle & Construction Equipment (Used)",
+      "keywords": ["commercial vehicle used", "used commercial vehicle", "used cv"],
+      "interest_rate": "Up to 26%",
+      "processing_fee": "Up to 3% of Loan Amount"
+    },
+    {
+      "id": "tractor_new",
+      "category": "Vehicle Loan",
+      "name": "Tractor / Farm Equipment Loan (New)",
+      "keywords": ["tractor new", "tractor loan", "tractor", "farm equipment new", "farm equipment"],
+      "interest_rate": "Up to 20%",
+      "processing_fee": "Up to 2% of Loan Amount"
+    },
+    {
+      "id": "tractor_used",
+      "category": "Vehicle Loan",
+      "name": "Tractor / Farm Equipment Loan (Used)",
+      "keywords": ["tractor used", "used tractor", "farm equipment used"],
+      "interest_rate": "Up to 28%",
+      "processing_fee": "Up to 3% of Loan Amount"
+    },
+    {
+      "id": "educational_loan",
+      "category": "Educational Loans",
+      "name": "Educational Loan",
+      "keywords": ["education loan", "educational loan", "student loan", "study loan"],
+      "interest_rate": "Up to 24%",
+      "processing_fee": "Up to 2% of loan amount"
+    },
+    {
+      "id": "business_agri_nbfc",
+      "category": "Commercial Banking",
+      "name": "Business Banking / Agri Banking / NBFC",
+      "keywords": ["business banking", "agri banking", "nbfc loan", "commercial banking"],
+      "interest_rate": "Up to 18%",
+      "processing_fee": "Up to 3% of loan amount"
+    },
+    {
+      "id": "real_estate_group",
+      "category": "Commercial Banking",
+      "name": "Real Estate Group (REG)",
+      "keywords": ["real estate group", "reg loan"],
+      "interest_rate": "Up to 22%",
+      "processing_fee": "Up to 2% of loan amount"
+    },
+    {
+      "id": "financial_institutions_group",
+      "category": "Commercial Banking",
+      "name": "Financial Institutions Group",
+      "keywords": ["financial institutions group", "fig loan"],
+      "interest_rate": "Up to 18%",
+      "processing_fee": "Up to 2% of loan amount"
+    },
+    {
+      "id": "mbl_secured",
+      "category": "Micro Business Loan",
+      "name": "MBL Secured (Secured by Collateral)",
+      "keywords": ["mbl secured", "micro business loan", "mbl", "collateral business"],
+      "interest_rate": "Up to 24% p.a.",
+      "processing_fee": "Up to 2.50% of Loan Amount"
+    },
+    {
+      "id": "mbl_credit_guarantee",
+      "category": "Micro Business Loan",
+      "name": "MBL (Secured by Credit Guarantee)",
+      "keywords": ["mbl credit guarantee", "credit guarantee loan"],
+      "interest_rate": "Up to 24% p.a.",
+      "processing_fee": "Up to 3% of loan amount"
+    },
+    {
+      "id": "unsecured_business_loan",
+      "category": "Business Loans",
+      "name": "Unsecured Business Loan",
+      "keywords": ["unsecured business loan", "business loan", "business loans", "msme loan"],
+      "interest_rate": "Up to 22% p.a.",
+      "processing_fee": "Up to 2% of Loan amount"
+    },
+    {
+      "id": "gold_loan",
+      "category": "Gold Loan",
+      "name": "Gold Loan",
+      "keywords": ["gold loan", "gold loans", "sona loan", "गोल्ड लोन"],
+      "interest_rate": "Up to 24% p.a.",
+      "processing_fee": "Up to 1% of Loan amount"
+    }
+  ]
+}

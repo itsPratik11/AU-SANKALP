@@ -1,0 +1,104 @@
+{
+  "source_file": "rates-at-a-glance_23rdApr'2026 - Copy.pdf",
+  "effective_from": "23rd April 2026",
+  "product": "Domestic & NRE/NRO Retail Fixed Deposits",
+  "day_convention_notes": "Upper bounds are inclusive (e.g., 12 Months = 365 days falls in 6 Months 1 Day to 12 Months; 30 Months = 912 days falls in 24 Months 1 Day to 30 Months; 36 Months = 1095 days falls in 30 Months 1 Day to 36 Months).",
+  "domestic_callable_under_3cr": [
+    {
+      "label": "7 Days to 1 Month 15 Days",
+      "min_days": 7,
+      "max_days": 45,
+      "regular_rate": 3.5,
+      "senior_rate": 4.0,
+      "non_callable_1cr_to_3cr_rate": null
+    },
+    {
+      "label": "1 Month 16 Days to 3 Months",
+      "min_days": 46,
+      "max_days": 91,
+      "regular_rate": 4.75,
+      "senior_rate": 5.25,
+      "non_callable_1cr_to_3cr_rate": null
+    },
+    {
+      "label": "3 Months 1 Day to 6 Months",
+      "min_days": 92,
+      "max_days": 182,
+      "regular_rate": 5.25,
+      "senior_rate": 5.75,
+      "non_callable_1cr_to_3cr_rate": null
+    },
+    {
+      "label": "6 Months 1 Day to 12 Months",
+      "min_days": 183,
+      "max_days": 365,
+      "regular_rate": 6.35,
+      "senior_rate": 6.85,
+      "non_callable_1cr_to_3cr_rate": null
+    },
+    {
+      "label": "12 Months 1 Day to 15 Months",
+      "min_days": 366,
+      "max_days": 456,
+      "regular_rate": 7.1,
+      "senior_rate": 7.6,
+      "non_callable_1cr_to_3cr_rate": 7.2
+    },
+    {
+      "label": "15 Months 1 Day to 18 Months",
+      "min_days": 457,
+      "max_days": 547,
+      "regular_rate": 7.0,
+      "senior_rate": 7.5,
+      "non_callable_1cr_to_3cr_rate": 7.1
+    },
+    {
+      "label": "18 Months 1 Day to 24 Months",
+      "min_days": 548,
+      "max_days": 730,
+      "regular_rate": 7.0,
+      "senior_rate": 7.5,
+      "non_callable_1cr_to_3cr_rate": 7.1
+    },
+    {
+      "label": "24 Months 1 Day to 30 Months",
+      "min_days": 731,
+      "max_days": 912,
+      "regular_rate": 7.1,
+      "senior_rate": 7.6,
+      "non_callable_1cr_to_3cr_rate": 7.2
+    },
+    {
+      "label": "30 Months 1 Day to 36 Months",
+      "min_days": 913,
+      "max_days": 1095,
+      "regular_rate": 7.25,
+      "senior_rate": 7.75,
+      "non_callable_1cr_to_3cr_rate": 7.35
+    },
+    {
+      "label": "36 Months 1 Day to 45 Months",
+      "min_days": 1096,
+      "max_days": 1368,
+      "regular_rate": 7.0,
+      "senior_rate": 7.5,
+      "non_callable_1cr_to_3cr_rate": null
+    },
+    {
+      "label": "45 Months 1 Day to less than 60 Months",
+      "min_days": 1369,
+      "max_days": 1824,
+      "regular_rate": 6.75,
+      "senior_rate": 7.25,
+      "non_callable_1cr_to_3cr_rate": null
+    },
+    {
+      "label": "60 Months to 120 Months",
+      "min_days": 1825,
+      "max_days": 3650,
+      "regular_rate": 6.75,
+      "senior_rate": 7.25,
+      "non_callable_1cr_to_3cr_rate": null
+    }
+  ]
+}

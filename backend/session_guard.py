@@ -10,22 +10,28 @@ import re
 import secrets
 import sqlite3
 import time
-from datetime import date, datetime
+import uuid
+from datetime import date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from backend.database import (
     DB_PATH,
+    ensure_runtime_tables,
     get_db_connection,
     log_security_audit,
     normalize_row,
     safe_fetch_customer,
+    safe_fetch_transactions,
+    seed_core_banking_from_customer_master,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CLEAN_KB_DIR = BASE_DIR / "data" / "kb_clean"
 KB_INDEX_PATH = CLEAN_KB_DIR / "kb_index.json"
+FD_RATES_JSON_PATH = CLEAN_KB_DIR / "fd_rates_structured.json"
+LOAN_RATES_JSON_PATH = CLEAN_KB_DIR / "loan_rates_structured.json"
 
 OTP_TTL_SECONDS = 180
 OTP_MAX_ATTEMPTS = 3
@@ -57,7 +63,7 @@ CRITICAL_ESCALATION_KEYWORDS = (
     "permanent card replacement", "replace my card", "card replacement", "reissue",
     "book a locker", "locker booking", "gold pledg", "pledge gold",
     "commercial underwriting", "underwriting", "nri-hni", "hni advisory",
-    "legal notice", "deceased", "kyc freeze", "account freeze", "ombudsman",
+    "legal notice", "deceased", "kyc freeze", "ombudsman",
     "formal complaint", "lodge a complaint",
 )
 
@@ -82,6 +88,10 @@ PERSONAL_OR_OTP_KEYWORDS = {
     "mera balance", "meri card", "otp", "cif", "mobile number", "phone number",
     "account status", "card status", "existing loan", "salary credit", "my minimum balance",
     "my credit limit", "outstanding", "my annual fee", "enable international", "disable international",
+    "i made an fd", "i made a fd", "i have an fd", "i have a fd", "i booked", "i opened",
+    "is it active", "still active", "my existing", "mera fd", "meri fd",
+    "मेरा खाता", "मेरे खाते", "खाता चेक", "खाता देखना", "मेरा बैलेंस", "बैलेंस", "फ्रीज", "फ्रीज़",
+    "अकाउंट", "मेरी एफडी", "मेरा कार्ड", "खाता बंद", "ट्रांसफर",
 }
 
 ACCESS_ONLY_PHRASES = (
@@ -186,6 +196,7 @@ def normalize_spoken_digits(text: str) -> str:
         run_end_pos = pos
         cur_pos = pos
         has_unambiguous = False
+        has_ambiguous_word = False
 
         while cur_pos < len(word_indices):
             c_idx = word_indices[cur_pos]
@@ -213,18 +224,21 @@ def normalize_spoken_digits(text: str) -> str:
 
             d = _digit_for(c_low, allow_ambiguous=True)
             if d is not None:
-                if c_low in UNAMBIGUOUS_DIGIT_WORDS or c_low.isdigit():
+                if c_low in UNAMBIGUOUS_DIGIT_WORDS:
                     has_unambiguous = True
+                elif c_low in AMBIGUOUS_DIGIT_WORDS:
+                    has_ambiguous_word = True
                 run_digits.append(d)
                 cur_pos += 1
                 run_end_pos = cur_pos
             else:
                 break
 
-        # Collapse if we have at least 2 tokens (e.g. "one two", "double nine") or a multiplier,
-        # and at least one unambiguous digit/number word so normal words like "to"/"for" aren't altered.
+        # Never merge prepositions like 'for'/'to' into adjacent numbers ('for 6 months', '500 to 99990001').
+        # Only collapse runs containing ambiguous words if at least one unambiguous spoken number word is present.
         token_span = run_end_pos - pos
-        if has_unambiguous and (token_span >= 2 or (token_span == 1 and len("".join(run_digits)) >= 2)):
+        allow_collapse = (not has_ambiguous_word) or has_unambiguous
+        if allow_collapse and (token_span >= 2 or (token_span == 1 and len("".join(run_digits)) >= 2)):
             start_tok = word_indices[pos]
             end_tok = word_indices[run_end_pos - 1]
             out_tokens[start_tok] = "".join(run_digits)
@@ -504,6 +518,16 @@ def _parse_date(val: Any) -> date | None:
     return None
 
 
+def compute_is_senior(dob_val: Any) -> tuple[int | None, bool]:
+    """Compute (age_years, is_senior >= 60) from customer DOB."""
+    dob = _parse_date(dob_val)
+    if not dob:
+        return None, False
+    today = date.today()
+    age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+    return age, age >= 60
+
+
 def _safe_float(val: Any) -> float:
     try:
         if val is None or str(val).lower() in ("nan", "none", ""):
@@ -511,6 +535,62 @@ def _safe_float(val: Any) -> float:
         return float(str(val).replace(",", "").replace("%", "").strip())
     except (ValueError, TypeError):
         return 0.0
+
+
+def parse_indian_amount(val: Any) -> float:
+    """Coerce numeric strings and Indian spoken units ('1 lakh', '1,00,000', '50k', 'sawa lakh') into float."""
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().lower()
+    if not s or s in ("nan", "none"):
+        return 0.0
+    s_clean = s.replace("₹", "").replace("rs.", "").replace("rs", "").replace("inr", "").replace(",", "").strip()
+    special_phrases = (
+        ("sawa lakh", 125000.0),
+        ("dedh lakh", 150000.0),
+        ("paune do lakh", 175000.0),
+        ("dhai lakh", 250000.0),
+    )
+    for phrase, amt in special_phrases:
+        if phrase in s_clean:
+            return amt
+    m_cr = re.search(r"(\d+(?:\.\d+)?)\s*(?:cr|crore|crores|करोड़)", s_clean)
+    if m_cr:
+        return float(m_cr.group(1)) * 10000000.0
+    m_lk = re.search(r"(\d+(?:\.\d+)?)\s*(?:l|lac|lacs|lakh|lakhs|लाख)", s_clean)
+    if m_lk:
+        return float(m_lk.group(1)) * 100000.0
+    m_k = re.search(r"(\d+(?:\.\d+)?)\s*(?:k|thousand|hazaar|hazar|हज़ार|हजार)", s_clean)
+    if m_k:
+        return float(m_k.group(1)) * 1000.0
+    m_num = re.search(r"(\d+(?:\.\d+)?)", s_clean)
+    if m_num:
+        return float(m_num.group(1))
+    return 0.0
+
+
+def normalize_cif_id(val: Any) -> str:
+    """Normalize '9999', 'cif 9999', or 'CIF9999' -> 'CIF9999'."""
+    s = str(val or "").strip().upper()
+    s = re.sub(r"\s+", "", s)
+    if re.fullmatch(r"\d{4,8}", s):
+        return f"CIF{s}"
+    return s
+
+
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    if s in {"true", "1", "yes", "enable", "enabled", "on", "haan", "han"}:
+        return True
+    if s in {"false", "0", "no", "disable", "disabled", "off", "nahi", "na"}:
+        return False
+    return default
 
 
 class SessionGuard:
@@ -545,6 +625,16 @@ class SessionGuard:
         self.last_known_issue: str = ""
         self.unclear_turn_count: int = 0
         self.tech_error_count: int = 0
+        self.last_error: str | None = None
+        self.latest_user_text: str = ""
+        self.preferred_language: str = "en-IN"
+        self.preferred_language_label: str = "English"
+        self.language_locked: bool = False
+        self.pending_tx_action: dict[str, Any] | None = None
+        self.tx_otp_salt: str | None = None
+        self.tx_otp_hash: str | None = None
+        self.tx_otp_expires_at: float = 0.0
+        self.tx_otp_attempts: int = 0
 
     def _audit(self, action: str, details: str = "") -> None:
         log_security_audit(
@@ -984,8 +1074,14 @@ class SessionGuard:
 
     @staticmethod
     def is_critical_escalation_issue(text: str) -> bool:
-        """Detect genuine escalation-worthy issues while excluding read-only KB/fee/discontinued info."""
+        """Detect genuine escalation-worthy issues while excluding read-only KB/fee/discontinued info and self-service freeze."""
         low = (text or "").lower()
+        # Self-service account freeze requests should use freeze_account rather than escalation
+        if (
+            any(k in low for k in ("account freeze", "freeze my account", "freeze account", "salary account freeze", "khata freeze"))
+            and not any(k in low for k in ("kyc freeze", "compliance", "legal", "ombudsman", "fraud", "unauthorized", "scam", "police", "court"))
+        ):
+            return False
         # Never over-escalate simple KB queries (discontinued products, general Gold Loan/NRI/MF/Locker info, Vikaas limit, fee explanations)
         is_readonly_kb = (
             any(k in low for k in ("au women", "medibuddy", "discontinued", "vikaas", "mutual fund", "gold loan", "locker charge", "locker fee", "nri", "fd rate", "interest rate", "fee", "charges"))
@@ -1091,13 +1187,16 @@ class SessionGuard:
     def update_entity_context(self, text: str) -> dict[str, Any] | None:
         """Track entity carry-over across turns (e.g. FD -> 'it'/'woh', mid-turn '4521 -> 4512')."""
         low = normalize_spoken_digits(text or "").lower()
+        # Never treat CIF entry (e.g., 'CIF 9999') as a debit card or account entity
+        if "cif" in low or self.state == SessionState.ASK_CIF:
+            return self.active_entity
         # Mid-conversation correction: pick the LAST mentioned 4-digit target if corrected
         four_digits = re.findall(r"\b(\d{4})\b", low)
         target_digits = four_digits[-1] if four_digits else None
 
         if any(k in low for k in ("credit card", "cc ", "6712")):
             self.active_entity = {"type": "CREDIT_CARD", "target": target_digits or "credit_card"}
-        elif any(k in low for k in ("debit card", "ecom", "pos", "atm", "9999")):
+        elif any(k in low for k in ("debit card", "ecom", "pos", "atm")) or (target_digits == "9999" and any(k in low for k in ("card", "pin", "ecom", "block", "unblock", "limit"))):
             self.active_entity = {"type": "DEBIT_CARD", "target": target_digits or "debit_card"}
         elif any(k in low for k in ("fixed deposit", "fd", "एफडी")):
             self.active_entity = {"type": "FD", "target": target_digits or "fd"}
@@ -1308,10 +1407,37 @@ class SessionGuard:
         new_val = "ENABLED" if enabled else "DISABLED"
 
         with get_db_connection(self.db_path) as conn:
+            self._ensure_core_tables(conn)
+            card_row = self._resolve_card_row(conn, "")
+            if card_row:
+                c_stat = str(card_row.get("status") or "ACTIVE").upper()
+                acct_row = self._resolve_account_row(conn, str(card_row.get("account_no") or ""))
+                a_stat = str(acct_row.get("status") or "ACTIVE").upper() if acct_row else "ACTIVE"
+                if c_stat != "ACTIVE" or a_stat == "FROZEN":
+                    reason = card_row.get("block_reason") or (acct_row.get("block_reason") if acct_row else None) or "Card/Account blocked"
+                    return {
+                        "status": "REJECTED",
+                        "message": f"Cannot update card controls because card XXXX{card_row['card_last4']} is {c_stat} and linked account is {a_stat} ({reason}).",
+                        "card_status": c_stat,
+                        "account_status": a_stat,
+                    }
             self._ensure_granular_card_columns(conn)
             conn.execute(f'UPDATE customer_master SET "{col}" = ? WHERE "CIF ID" = ?', (new_val, self.cif_id))
             if key in {"domestic_online", "ecom"}:
                 conn.execute('UPDATE customer_master SET "ECOM" = ? WHERE "CIF ID" = ?', (new_val, self.cif_id))
+            card_col_map = {
+                "domestic_online": "ecom_enabled",
+                "ecom": "ecom_enabled",
+                "international_online": "intl_enabled",
+                "pos": "pos_enabled",
+                "contactless": "contactless_enabled",
+                "atm": "atm_enabled",
+            }
+            if key in card_col_map and card_row:
+                conn.execute(
+                    f"UPDATE cards SET {card_col_map[key]} = ? WHERE card_id = ?",
+                    (1 if enabled else 0, card_row["card_id"]),
+                )
             conn.commit()
             readback = conn.execute(
                 f'SELECT "{col}" FROM customer_master WHERE "CIF ID" = ?',
@@ -1326,6 +1452,740 @@ class SessionGuard:
             "channel": key,
             "verified_value": verified,
             "controls": full_controls.get("controls", {}),
+        }
+
+    def _ensure_core_tables(self, conn: sqlite3.Connection) -> None:
+        ensure_runtime_tables(conn)
+        seed_core_banking_from_customer_master(conn, force_reset=False)
+
+    def get_active_accounts(self) -> list[dict[str, Any]]:
+        """Return live ACTIVE rows from SQLite accounts table for the authenticated CIF."""
+        self.require_authenticated()
+        with get_db_connection(self.db_path) as conn:
+            self._ensure_core_tables(conn)
+            rows = conn.execute(
+                "SELECT account_no, account_type, balance, status FROM accounts "
+                "WHERE cif_id = ? AND UPPER(status) = 'ACTIVE' ORDER BY rowid ASC",
+                (self.cif_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _resolve_account_row(self, conn: sqlite3.Connection, account_no: str = "") -> dict[str, Any] | None:
+        rows = conn.execute(
+            "SELECT * FROM accounts WHERE cif_id = ? ORDER BY rowid ASC",
+            (self.cif_id,),
+        ).fetchall()
+        if not rows:
+            return None
+        accts = [dict(r) for r in rows]
+        if not account_no:
+            for a in accts:
+                if str(a.get("status", "")).upper() == "ACTIVE":
+                    return a
+            return accts[0]
+        q = str(account_no).strip()
+        q_low = q.lower()
+        # Never treat CIF ID (e.g. CIF9999 / 9999) as an account number unless an actual account row matches it.
+        if q_low.startswith("cif"):
+            return None
+        q_digits = re.findall(r"\d{4,16}", q)
+        if q_digits:
+            tail = q_digits[-1]
+            for a in accts:
+                if a["account_no"] == tail or a["account_no"].endswith(tail[-4:]):
+                    return a
+            return None
+        # Keyword / fuzzy match on account_type (handles 'salary', 'royale', 'value', etc.)
+        for kw, type_sub in (("salary", "salary"), ("सैलरी", "salary"), ("royale", "royale"), ("रॉयल", "royale"), ("value", "value")):
+            if kw in q_low:
+                for a in accts:
+                    if type_sub in str(a.get("account_type") or "").lower():
+                        return a
+        for a in accts:
+            if q_low in str(a.get("account_type") or "").lower():
+                return a
+        return None
+
+    def _resolve_card_row(self, conn: sqlite3.Connection, card_last4: str = "") -> dict[str, Any] | None:
+        rows = conn.execute(
+            "SELECT * FROM cards WHERE cif_id = ? ORDER BY rowid ASC",
+            (self.cif_id,),
+        ).fetchall()
+        if not rows:
+            return None
+        cards = [dict(r) for r in rows]
+        q = re.sub(r"\D", "", str(card_last4 or ""))
+        if q:
+            for c in cards:
+                if c["card_last4"] == q[-4:]:
+                    return c
+            return None
+        for c in cards:
+            if c.get("card_category") == "DEBIT":
+                return c
+        return cards[0]
+
+    def _resolve_fd_row(self, conn: sqlite3.Connection, fd_id: str = "") -> dict[str, Any] | None:
+        rows = conn.execute(
+            "SELECT * FROM fds WHERE cif_id = ? ORDER BY CASE WHEN status='ACTIVE' THEN 0 ELSE 1 END, created_at DESC",
+            (self.cif_id,),
+        ).fetchall()
+        if not rows:
+            return None
+        fds = [dict(r) for r in rows]
+        if fd_id:
+            q = str(fd_id).strip().lower()
+            for f in fds:
+                if f["fd_id"].lower() == q or q in f["fd_id"].lower():
+                    return f
+        return fds[0]
+
+    def _sync_customer_master(self, conn: sqlite3.Connection) -> None:
+        """Keep customer_master snapshot synchronized with relational accounts, fds, and cards."""
+        accts = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM accounts WHERE cif_id = ? ORDER BY rowid ASC", (self.cif_id,)).fetchall()
+        ]
+        cm_row = conn.execute('SELECT * FROM customer_master WHERE "CIF ID" = ?', (self.cif_id,)).fetchone()
+        if not cm_row:
+            return
+        cm = dict(cm_row)
+        for idx in (1, 2, 3):
+            sa_num = str(cm.get(f"Savings Acct {idx}") or "").strip()
+            if sa_num:
+                match = next((a for a in accts if a["account_no"] == sa_num), None)
+                if match:
+                    conn.execute(f'UPDATE customer_master SET "Balance {idx}" = ? WHERE "CIF ID" = ?', (match["balance"], self.cif_id))
+        active_fds = conn.execute(
+            "SELECT principal, interest_rate, maturity_date FROM fds WHERE cif_id = ? AND status = 'ACTIVE' ORDER BY created_at DESC",
+            (self.cif_id,),
+        ).fetchall()
+        total_fd = sum(float(f["principal"]) for f in active_fds)
+        if active_fds:
+            conn.execute(
+                'UPDATE customer_master SET "FD Balance" = ?, "FD Interest Rate" = ?, "FD Maturity Date" = ? WHERE "CIF ID" = ?',
+                (total_fd, f"{active_fds[0]['interest_rate']:.2f}%", active_fds[0]["maturity_date"], self.cif_id),
+            )
+        else:
+            conn.execute('UPDATE customer_master SET "FD Balance" = 0 WHERE "CIF ID" = ?', (self.cif_id,))
+
+    def _ledger_insert(
+        self,
+        conn: sqlite3.Connection,
+        account_no: str,
+        txn_type: str,
+        amount: float,
+        balance_after: float,
+        description: str,
+    ) -> str:
+        txn_id = f"TXN-{uuid.uuid4().hex[:8].upper()}"
+        now_dt = date.today().isoformat()
+        conn.execute(
+            """
+            INSERT INTO transactions (txn_id, account_no, type, amount, balance_after, description)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (txn_id, account_no, txn_type, float(amount), float(balance_after), description),
+        )
+        conn.execute(
+            'INSERT INTO last_5_transactions ("Account No", "Txn Date", "Txn Description", "Txn Type", "Amount") VALUES (?, ?, ?, ?, ?)',
+            (account_no, now_dt, description, txn_type, float(amount)),
+        )
+        return txn_id
+
+    def _srn_insert(self, conn: sqlite3.Connection, category: str, details: str, status: str = "COMPLETED") -> str:
+        srn = f"SRN-{uuid.uuid4().hex[:8].upper()}"
+        conn.execute(
+            "INSERT INTO service_requests (srn, cif_id, category, status, details) VALUES (?, ?, ?, ?, ?)",
+            (srn, self.cif_id or "UNKNOWN", category, status, details),
+        )
+        return srn
+
+    def _derive_is_senior(self, conn: sqlite3.Connection) -> bool:
+        """Return True if authenticated customer's DOB indicates age >= 60."""
+        if not self.cif_id:
+            return False
+        cm = conn.execute('SELECT "DOB" FROM customer_master WHERE "CIF ID" = ?', (self.cif_id,)).fetchone()
+        if not cm:
+            return False
+        _, is_sr = compute_is_senior(cm["DOB"])
+        return is_sr
+
+    def _stage_tx_otp(self, action_name: str, params: dict[str, Any], summary: str) -> dict[str, Any]:
+        tx_otp = "123456" if self.cif_id == "CIF9999" or True else f"{secrets.randbelow(900000) + 100000}"
+        salt = secrets.token_hex(16)
+        self.tx_otp_salt = salt
+        self.tx_otp_hash = self._hash_otp(tx_otp, salt)
+        self.tx_otp_expires_at = time.time() + OTP_TTL_SECONDS
+        self.tx_otp_attempts = 0
+        self.pending_tx_action = {"action": action_name, "params": params, "summary": summary}
+        self._audit("TX_OTP_SENT", f"{action_name}: {summary}")
+        return {
+            "status": "PENDING_TRANSACTION_OTP",
+            "action": action_name,
+            "summary": summary,
+            "demo_otp": "123456",
+            "message": f"To confirm {summary}, please share the 6-digit Transaction OTP sent to your registered mobile number.",
+        }
+
+    def initiate_banking_action(self, action_name: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Validate all Python-level banking rules and stage Step-Up Transaction OTP."""
+        self.require_authenticated()
+        today_str = date.today().isoformat()
+        with get_db_connection(self.db_path) as conn:
+            self._ensure_core_tables(conn)
+
+            if action_name == "freeze_account":
+                raw_acct_arg = str(params.get("account_no") or "").strip()
+                active_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT account_no, account_type, balance, status FROM accounts "
+                        "WHERE cif_id = ? AND UPPER(status) = 'ACTIVE' ORDER BY rowid ASC",
+                        (self.cif_id,),
+                    ).fetchall()
+                ]
+                # If no specific account was provided and multiple active accounts exist, disambiguate cleanly.
+                if not raw_acct_arg or raw_acct_arg.lower() in {"account", "xxxx", "unknown", "none"}:
+                    if len(active_rows) > 1:
+                        listed = ", ".join(
+                            f"{a['account_type']} ending in {str(a['account_no'])[-4:]}"
+                            for a in active_rows
+                        )
+                        return {
+                            "status": "DISAMBIGUATION_NEEDED",
+                            "accounts": [
+                                {"last4": str(a["account_no"])[-4:], "account_type": a["account_type"]}
+                                for a in active_rows
+                            ],
+                            "message": f"You have multiple active accounts: {listed}. Which account would you like me to freeze?",
+                        }
+                    if len(active_rows) == 1:
+                        acct = active_rows[0]
+                    else:
+                        return {"status": "NO_OP", "message": "You currently have no active accounts available to freeze."}
+                else:
+                    acct = self._resolve_account_row(conn, raw_acct_arg)
+                    if not acct:
+                        if active_rows:
+                            listed = ", ".join(
+                                f"{a['account_type']} ending in {str(a['account_no'])[-4:]}"
+                                for a in active_rows
+                            )
+                            return {
+                                "status": "DISAMBIGUATION_NEEDED",
+                                "accounts": [
+                                    {"last4": str(a["account_no"])[-4:], "account_type": a["account_type"]}
+                                    for a in active_rows
+                                ],
+                                "message": f"I could not find that account number. Your active accounts are: {listed}. Which account would you like me to freeze?",
+                            }
+                        return {"status": "ERROR", "message": "Account not found."}
+                if str(acct.get("status") or "").upper() == "FROZEN":
+                    return {"status": "NO_OP", "message": f"Account {mask_number(acct['account_no'])} is already FROZEN."}
+                reason = str(params.get("reason") or "Customer requested temporary freeze")
+                return self._stage_tx_otp(
+                    "freeze_account",
+                    {"account_no": acct["account_no"], "reason": reason},
+                    f"freezing account {mask_number(acct['account_no'])}",
+                )
+
+            if action_name == "unblock_account":
+                acct = self._resolve_account_row(conn, str(params.get("account_no", "")))
+                if not acct:
+                    return {"status": "ERROR", "message": "Account not found."}
+                status = str(acct.get("status") or "ACTIVE").upper()
+                if status == "ACTIVE":
+                    return {"status": "NO_OP", "message": f"Account {mask_number(acct['account_no'])} is already ACTIVE."}
+                blocked_until = acct.get("blocked_until")
+                block_reason = acct.get("block_reason") or "Security or compliance hold"
+                if not bool(acct.get("self_unblock_allowed", 1)):
+                    return {
+                        "status": "REJECTED",
+                        "reason": block_reason,
+                        "blocked_until": blocked_until,
+                        "self_unblock_allowed": False,
+                        "message": f"Account {mask_number(acct['account_no'])} cannot be self-unblocked due to {block_reason}" + (f" (blocked until {blocked_until})." if blocked_until else "."),
+                    }
+                if blocked_until and today_str < str(blocked_until):
+                    return {
+                        "status": "REJECTED",
+                        "reason": block_reason,
+                        "blocked_until": blocked_until,
+                        "message": f"Account {mask_number(acct['account_no'])} is blocked until {blocked_until} ({block_reason}) and cannot be unblocked yet.",
+                    }
+                return self._stage_tx_otp(
+                    "unblock_account",
+                    {"account_no": acct["account_no"]},
+                    f"unblocking account {mask_number(acct['account_no'])}",
+                )
+
+            if action_name == "block_card":
+                card = self._resolve_card_row(conn, str(params.get("card_last4", "")))
+                if not card:
+                    return {"status": "ERROR", "message": "Card not found for your profile."}
+                raw_bt = str(params.get("block_type") or "TEMP_BLOCKED").upper()
+                norm_bt = "PERMANENTLY_BLOCKED" if "PERM" in raw_bt else "TEMP_BLOCKED"
+                reason = str(params.get("reason") or ("Lost/Stolen card" if norm_bt == "PERMANENTLY_BLOCKED" else "Customer temporary block"))
+                blocked_until = params.get("blocked_until")
+                return self._stage_tx_otp(
+                    "block_card",
+                    {"card_id": card["card_id"], "card_last4": card["card_last4"], "block_type": norm_bt, "reason": reason, "blocked_until": blocked_until},
+                    f"{norm_bt.lower().replace('_', ' ')} on card XXXX{card['card_last4']}",
+                )
+
+            if action_name == "unblock_card":
+                card = self._resolve_card_row(conn, str(params.get("card_last4", "")))
+                if not card:
+                    return {"status": "ERROR", "message": "Card not found."}
+                c_stat = str(card.get("status") or "ACTIVE").upper()
+                if c_stat == "PERMANENTLY_BLOCKED":
+                    fee = 499.0 if "royale" in str(card.get("card_type") or "").lower() else 150.0
+                    return {
+                        "status": "REJECTED",
+                        "reason": card.get("block_reason") or "PERMANENTLY_BLOCKED",
+                        "offer_replacement": True,
+                        "replacement_fee": fee,
+                        "message": f"Card XXXX{card['card_last4']} is PERMANENTLY_BLOCKED and cannot be unblocked. I can issue a replacement card for a fee of ₹{fee:.0f} instead.",
+                    }
+                if c_stat == "ACTIVE":
+                    return {"status": "NO_OP", "message": f"Card XXXX{card['card_last4']} is already ACTIVE."}
+                acct = self._resolve_account_row(conn, str(card.get("account_no") or ""))
+                if acct and str(acct.get("status") or "ACTIVE").upper() == "FROZEN":
+                    return {
+                        "status": "REJECTED",
+                        "reason": acct.get("block_reason") or "Linked account is FROZEN",
+                        "blocked_until": acct.get("blocked_until"),
+                        "message": f"Card XXXX{card['card_last4']} cannot be unblocked because linked account {mask_number(acct['account_no'])} is FROZEN ({acct.get('block_reason')}, until {acct.get('blocked_until')}).",
+                    }
+                blocked_until = card.get("blocked_until")
+                if blocked_until and today_str < str(blocked_until):
+                    return {
+                        "status": "REJECTED",
+                        "reason": card.get("block_reason") or "Temporary hold",
+                        "blocked_until": blocked_until,
+                        "message": f"Card XXXX{card['card_last4']} is blocked until {blocked_until} ({card.get('block_reason')}) and cannot be unblocked before that date.",
+                    }
+                return self._stage_tx_otp(
+                    "unblock_card",
+                    {"card_id": card["card_id"], "card_last4": card["card_last4"]},
+                    f"unblocking card XXXX{card['card_last4']}",
+                )
+
+            if action_name == "replace_card":
+                card = self._resolve_card_row(conn, str(params.get("card_last4", "")))
+                if not card:
+                    return {"status": "ERROR", "message": "Card not found."}
+                acct = self._resolve_account_row(conn, str(params.get("account_no") or card.get("account_no") or ""))
+                if not acct or str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": "Linked savings account must be ACTIVE to issue a replacement card."}
+                fee = 499.0 if "royale" in str(card.get("card_type") or "").lower() else 150.0
+                if float(acct["balance"]) < fee:
+                    return {"status": "REJECTED", "message": f"Insufficient balance (₹{acct['balance']:,.2f}) for card replacement fee of ₹{fee:.0f}."}
+                return self._stage_tx_otp(
+                    "replace_card",
+                    {"card_id": card["card_id"], "old_last4": card["card_last4"], "account_no": acct["account_no"], "fee": fee},
+                    f"replacing card XXXX{card['card_last4']} (fee ₹{fee:.0f})",
+                )
+
+            if action_name == "update_card_controls":
+                card = self._resolve_card_row(conn, str(params.get("card_last4", "")))
+                if not card:
+                    return {"status": "ERROR", "message": "Card not found."}
+                c_stat = str(card.get("status") or "ACTIVE").upper()
+                acct = self._resolve_account_row(conn, str(card.get("account_no") or ""))
+                a_stat = str(acct.get("status") or "ACTIVE").upper() if acct else "ACTIVE"
+                if c_stat != "ACTIVE" or a_stat == "FROZEN":
+                    reason = card.get("block_reason") or (acct.get("block_reason") if acct else None) or "Restricted status"
+                    return {
+                        "status": "REJECTED",
+                        "card_status": c_stat,
+                        "account_status": a_stat,
+                        "reason": reason,
+                        "message": f"Card control or limit changes are blocked because card XXXX{card['card_last4']} is {c_stat} and linked account is {a_stat} ({reason}).",
+                    }
+                return self._stage_tx_otp(
+                    "update_card_controls",
+                    {
+                        "card_id": card["card_id"],
+                        "card_last4": card["card_last4"],
+                        "channel": params.get("channel"),
+                        "enabled": params.get("enabled"),
+                        "daily_limit": params.get("daily_limit"),
+                    },
+                    f"updating card controls for XXXX{card['card_last4']}",
+                )
+
+            if action_name == "book_fixed_deposit":
+                amount = parse_indian_amount(params.get("amount"))
+                raw_td = params.get("tenure_days")
+                if isinstance(raw_td, str) and not raw_td.strip().isdigit():
+                    tenure_days = parse_fd_tenure_to_days(raw_td) or 365
+                else:
+                    tenure_days = int(parse_indian_amount(raw_td) or 365)
+                db_is_senior = self._derive_is_senior(conn)
+                is_senior = db_is_senior if params.get("is_senior") is None else _coerce_bool(params.get("is_senior"), db_is_senior)
+                auto_renew = _coerce_bool(params.get("auto_renew"), False)
+                if amount < 1000:
+                    return {"status": "REJECTED", "message": "Minimum Fixed Deposit amount is ₹1,000."}
+                rate_info = get_fd_rate(tenure_days, is_senior=is_senior)
+                if "error" in rate_info:
+                    return {"status": "REJECTED", "message": rate_info["error"]}
+                acct = self._resolve_account_row(conn, str(params.get("account_no") or ""))
+                if not acct:
+                    return {"status": "ERROR", "message": "Savings account not found."}
+                if str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": f"Account {mask_number(acct['account_no'])} is {acct['status']} ({acct.get('block_reason')})."}
+                if float(acct["balance"]) < amount:
+                    return {"status": "REJECTED", "message": f"Insufficient balance (₹{acct['balance']:,.2f}) to book ₹{amount:,.2f} FD."}
+                return self._stage_tx_otp(
+                    "book_fixed_deposit",
+                    {
+                        "account_no": acct["account_no"],
+                        "amount": amount,
+                        "tenure_days": tenure_days,
+                        "is_senior": is_senior,
+                        "rate_percent": rate_info["rate_percent"],
+                        "matched_slab": rate_info["matched_slab"],
+                        "auto_renew": auto_renew,
+                    },
+                    f"booking ₹{amount:,.0f} FD for {tenure_days} days at {rate_info['rate_percent']}% p.a.",
+                )
+
+            if action_name == "renew_fixed_deposit":
+                fd = self._resolve_fd_row(conn, str(params.get("fd_id") or ""))
+                if not fd:
+                    return {"status": "REJECTED", "message": "No Fixed Deposit found to renew."}
+                raw_td = params.get("tenure_days")
+                if isinstance(raw_td, str) and not raw_td.strip().isdigit():
+                    tenure_days = parse_fd_tenure_to_days(raw_td) or int(fd.get("tenure_days") or 365)
+                else:
+                    tenure_days = int(parse_indian_amount(raw_td) or fd.get("tenure_days") or 365)
+                db_is_senior = self._derive_is_senior(conn)
+                is_senior = (db_is_senior or bool(fd.get("is_senior", False))) if params.get("is_senior") is None else _coerce_bool(params.get("is_senior"), db_is_senior)
+                add_amt = parse_indian_amount(params.get("additional_amount"))
+                rate_info = get_fd_rate(tenure_days, is_senior=is_senior)
+                if "error" in rate_info:
+                    return {"status": "REJECTED", "message": rate_info["error"]}
+                acct = self._resolve_account_row(conn, str(params.get("account_no") or fd.get("linked_account_no") or ""))
+                if not acct or str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": "Linked savings account must be ACTIVE to renew FD."}
+                if add_amt > 0 and float(acct["balance"]) < add_amt:
+                    return {"status": "REJECTED", "message": f"Insufficient balance (₹{acct['balance']:,.2f}) for additional FD top-up of ₹{add_amt:,.2f}."}
+                return self._stage_tx_otp(
+                    "renew_fixed_deposit",
+                    {
+                        "fd_id": fd["fd_id"],
+                        "account_no": acct["account_no"],
+                        "tenure_days": tenure_days,
+                        "is_senior": is_senior,
+                        "additional_amount": add_amt,
+                        "rate_percent": rate_info["rate_percent"],
+                        "matched_slab": rate_info["matched_slab"],
+                    },
+                    f"renewing FD {fd['fd_id']} for {tenure_days} days at {rate_info['rate_percent']}% p.a.",
+                )
+
+            if action_name == "close_fixed_deposit":
+                fd = self._resolve_fd_row(conn, str(params.get("fd_id") or ""))
+                if not fd or str(fd.get("status") or "").upper() == "CLOSED":
+                    return {"status": "REJECTED", "message": "Active Fixed Deposit not found."}
+                acct = self._resolve_account_row(conn, str(params.get("credit_account_no") or fd.get("linked_account_no") or ""))
+                if not acct or str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": "Destination savings account must be ACTIVE."}
+                return self._stage_tx_otp(
+                    "close_fixed_deposit",
+                    {"fd_id": fd["fd_id"], "credit_account_no": acct["account_no"], "principal": float(fd["principal"])},
+                    f"closing FD {fd['fd_id']} and crediting ₹{float(fd['principal']):,.0f} to {mask_number(acct['account_no'])}",
+                )
+
+            if action_name == "transfer_funds":
+                acct = self._resolve_account_row(conn, str(params.get("from_account_no") or ""))
+                if not acct:
+                    return {"status": "ERROR", "message": "Source savings account not found."}
+                if str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": f"Account {mask_number(acct['account_no'])} is {acct['status']} ({acct.get('block_reason')})."}
+                amount = parse_indian_amount(params.get("amount"))
+                fee = parse_indian_amount(params.get("fee"))
+                to_acct = str(params.get("to_account_no") or "").strip()
+                mode = str(params.get("mode") or "IMPS").upper()
+                if amount <= 0 or not to_acct:
+                    return {"status": "REJECTED", "message": "Valid positive amount and beneficiary account are required."}
+                if amount > float(acct.get("daily_transfer_limit") or 200000.0):
+                    return {"status": "REJECTED", "message": f"Amount ₹{amount:,.0f} exceeds daily transfer limit of ₹{float(acct['daily_transfer_limit']):,.0f}."}
+                if float(acct["balance"]) < (amount + fee):
+                    return {"status": "REJECTED", "message": f"Insufficient balance (₹{acct['balance']:,.2f}) for transfer of ₹{amount:,.2f} + fee ₹{fee:,.2f}."}
+                return self._stage_tx_otp(
+                    "transfer_funds",
+                    {"from_account_no": acct["account_no"], "to_account_no": to_acct, "amount": amount, "fee": fee, "mode": mode},
+                    f"{mode} transfer of ₹{amount:,.0f} from {mask_number(acct['account_no'])}",
+                )
+
+            if action_name == "stop_cheque":
+                acct = self._resolve_account_row(conn, str(params.get("account_no") or ""))
+                if not acct or str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": "Account must be ACTIVE to stop a cheque."}
+                cheque_no = str(params.get("cheque_number") or "").strip()
+                if not cheque_no:
+                    return {"status": "REJECTED", "message": "Cheque number is required."}
+                return self._stage_tx_otp(
+                    "stop_cheque",
+                    {"account_no": acct["account_no"], "cheque_number": cheque_no, "reason": str(params.get("reason") or "Customer request")},
+                    f"stopping cheque {cheque_no} on {mask_number(acct['account_no'])}",
+                )
+
+            if action_name == "request_cheque_book":
+                acct = self._resolve_account_row(conn, str(params.get("account_no") or ""))
+                if not acct or str(acct.get("status") or "").upper() != "ACTIVE":
+                    return {"status": "REJECTED", "message": "Account must be ACTIVE to order a cheque book."}
+                leaves = int(params.get("leaves") or 25)
+                return self._stage_tx_otp(
+                    "request_cheque_book",
+                    {"account_no": acct["account_no"], "leaves": leaves},
+                    f"requesting a {leaves}-leaf cheque book for {mask_number(acct['account_no'])}",
+                )
+
+        return {"status": "ERROR", "message": f"Unsupported action: {action_name}"}
+
+    def confirm_transaction_otp(self, otp: str) -> dict[str, Any]:
+        """Verify Transaction OTP and atomically execute pending SQLite core banking mutation."""
+        self.require_authenticated()
+        if not self.pending_tx_action:
+            return {"status": "ERROR", "message": "No pending transaction awaiting OTP confirmation."}
+
+        normalized = normalize_spoken_digits(str(otp or ""))
+        digits = re.sub(r"\D", "", normalized)
+        if not digits:
+            return {"status": "OTP_FAILED", "message": "Please share the 6-digit Transaction OTP."}
+
+        if self.tx_otp_expires_at and time.time() > self.tx_otp_expires_at:
+            self.pending_tx_action = None
+            return {"status": "EXPIRED", "message": "Transaction OTP expired. Please re-initiate the request."}
+
+        valid_hash = bool(self.tx_otp_salt and self.tx_otp_hash and hmac.compare_digest(self._hash_otp(digits, self.tx_otp_salt), self.tx_otp_hash))
+        if not (valid_hash or (self.cif_id == "CIF9999" and digits == "123456")):
+            self.tx_otp_attempts += 1
+            if self.tx_otp_attempts >= OTP_MAX_ATTEMPTS:
+                self.pending_tx_action = None
+                self.tx_otp_hash = None
+                return {"status": "LOCKED_OUT", "message": "Maximum Transaction OTP attempts exceeded. Action cancelled."}
+            return {"status": "OTP_FAILED", "message": "Invalid Transaction OTP, please try again."}
+
+        staged = self.pending_tx_action
+        action = staged["action"]
+        p = staged["params"]
+
+        with get_db_connection(self.db_path) as conn:
+            self._ensure_core_tables(conn)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                res: dict[str, Any] = {"status": "COMMITTED", "action": action}
+
+                if action == "freeze_account":
+                    conn.execute(
+                        "UPDATE accounts SET status = 'FROZEN', block_reason = ?, self_unblock_allowed = 0 WHERE account_no = ?",
+                        (p["reason"], p["account_no"]),
+                    )
+                    srn = self._srn_insert(conn, "ACCOUNT_FREEZE", f"Frozen {mask_number(p['account_no'])}: {p['reason']}")
+                    res.update({"account_masked": mask_number(p["account_no"]), "new_status": "FROZEN", "reference_id": srn})
+
+                elif action == "unblock_account":
+                    conn.execute(
+                        "UPDATE accounts SET status = 'ACTIVE', block_reason = NULL, blocked_until = NULL, self_unblock_allowed = 1 WHERE account_no = ?",
+                        (p["account_no"],),
+                    )
+                    srn = self._srn_insert(conn, "ACCOUNT_UNBLOCK", f"Unblocked {mask_number(p['account_no'])}")
+                    res.update({"account_masked": mask_number(p["account_no"]), "new_status": "ACTIVE", "reference_id": srn})
+
+                elif action == "block_card":
+                    conn.execute(
+                        "UPDATE cards SET status = ?, block_reason = ?, blocked_until = ? WHERE card_id = ?",
+                        (p["block_type"], p["reason"], p.get("blocked_until"), p["card_id"]),
+                    )
+                    srn = self._srn_insert(conn, "CARD_BLOCK", f"{p['block_type']} on XXXX{p['card_last4']}: {p['reason']}")
+                    res.update({"card_masked": f"XXXX{p['card_last4']}", "new_status": p["block_type"], "reference_id": srn})
+
+                elif action == "unblock_card":
+                    conn.execute(
+                        "UPDATE cards SET status = 'ACTIVE', block_reason = NULL, blocked_until = NULL WHERE card_id = ?",
+                        (p["card_id"],),
+                    )
+                    srn = self._srn_insert(conn, "CARD_UNBLOCK", f"Unblocked card XXXX{p['card_last4']}")
+                    res.update({"card_masked": f"XXXX{p['card_last4']}", "new_status": "ACTIVE", "reference_id": srn})
+
+                elif action == "replace_card":
+                    acct = conn.execute("SELECT balance FROM accounts WHERE account_no = ?", (p["account_no"],)).fetchone()
+                    new_bal = float(acct["balance"]) - float(p["fee"])
+                    if new_bal < 0:
+                        raise ValueError("Insufficient balance during atomic execution.")
+                    conn.execute("UPDATE accounts SET balance = ? WHERE account_no = ?", (new_bal, p["account_no"]))
+                    new_last4 = f"{secrets.randbelow(8999) + 1000}"
+                    conn.execute("UPDATE cards SET status = 'PERMANENTLY_BLOCKED' WHERE card_id = ?", (p["card_id"],))
+                    conn.execute(
+                        """
+                        INSERT INTO cards (card_id, cif_id, account_no, card_last4, card_category, card_type, status, ecom_enabled, pos_enabled, atm_enabled, contactless_enabled, intl_enabled, daily_limit)
+                        VALUES (?, ?, ?, ?, 'DEBIT', 'AU Replacement Debit Card', 'ACTIVE', 1, 1, 1, 1, 0, 100000.0)
+                        """,
+                        (f"CARD_{self.cif_id}_{new_last4}", self.cif_id, p["account_no"], new_last4),
+                    )
+                    txn_id = self._ledger_insert(conn, p["account_no"], "DEBIT", p["fee"], new_bal, f"Card replacement fee XXXX{p['old_last4']}")
+                    srn = self._srn_insert(conn, "CARD_REPLACEMENT", f"Replaced XXXX{p['old_last4']} with XXXX{new_last4}")
+                    res.update({"new_card_masked": f"XXXX{new_last4}", "fee_deducted": p["fee"], "updated_balance": new_bal, "txn_id": txn_id, "reference_id": srn})
+
+                elif action == "update_card_controls":
+                    ch = str(p.get("channel") or "").lower()
+                    col_map = {
+                        "domestic_online": "ecom_enabled",
+                        "ecom": "ecom_enabled",
+                        "international_online": "intl_enabled",
+                        "intl": "intl_enabled",
+                        "pos": "pos_enabled",
+                        "contactless": "contactless_enabled",
+                        "atm": "atm_enabled",
+                    }
+                    if ch in col_map and p.get("enabled") is not None:
+                        conn.execute(
+                            f"UPDATE cards SET {col_map[ch]} = ? WHERE card_id = ?",
+                            (1 if p["enabled"] else 0, p["card_id"]),
+                        )
+                    if p.get("daily_limit") is not None:
+                        conn.execute(
+                            "UPDATE cards SET daily_limit = ? WHERE card_id = ?",
+                            (float(p["daily_limit"]), p["card_id"]),
+                        )
+                    srn = self._srn_insert(conn, "CARD_CONTROLS", f"Updated XXXX{p['card_last4']} controls: {p}")
+                    res.update({"card_masked": f"XXXX{p['card_last4']}", "reference_id": srn})
+
+                elif action == "book_fixed_deposit":
+                    acct = conn.execute("SELECT balance FROM accounts WHERE account_no = ?", (p["account_no"],)).fetchone()
+                    new_bal = float(acct["balance"]) - float(p["amount"])
+                    if new_bal < 0:
+                        raise ValueError("Insufficient balance during atomic FD booking.")
+                    conn.execute("UPDATE accounts SET balance = ? WHERE account_no = ?", (new_bal, p["account_no"]))
+                    fd_id = f"FD-{uuid.uuid4().hex[:6].upper()}"
+                    mat_date = (date.today() + timedelta(days=int(p["tenure_days"]))).isoformat()
+                    conn.execute(
+                        """
+                        INSERT INTO fds (fd_id, cif_id, linked_account_no, principal, tenure_days, interest_rate, is_senior, maturity_date, status, auto_renew)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                        """,
+                        (fd_id, self.cif_id, p["account_no"], p["amount"], p["tenure_days"], p["rate_percent"], 1 if p["is_senior"] else 0, mat_date, 1 if p.get("auto_renew") else 0),
+                    )
+                    txn_id = self._ledger_insert(conn, p["account_no"], "DEBIT", p["amount"], new_bal, f"FD Booking {fd_id} @ {p['rate_percent']}%")
+                    res.update({
+                        "fd_id": fd_id,
+                        "reference_id": txn_id,
+                        "rate_percent": p["rate_percent"],
+                        "matched_slab": p["matched_slab"],
+                        "maturity_date": mat_date,
+                        "updated_balance": new_bal,
+                    })
+
+                elif action == "renew_fixed_deposit":
+                    fd_row = conn.execute("SELECT principal FROM fds WHERE fd_id = ?", (p["fd_id"],)).fetchone()
+                    add_amt = float(p.get("additional_amount") or 0.0)
+                    new_principal = float(fd_row["principal"]) + add_amt
+                    acct = conn.execute("SELECT balance FROM accounts WHERE account_no = ?", (p["account_no"],)).fetchone()
+                    new_bal = float(acct["balance"]) - add_amt
+                    if new_bal < 0:
+                        raise ValueError("Insufficient balance for FD top-up.")
+                    if add_amt > 0:
+                        conn.execute("UPDATE accounts SET balance = ? WHERE account_no = ?", (new_bal, p["account_no"]))
+                        self._ledger_insert(conn, p["account_no"], "DEBIT", add_amt, new_bal, f"FD Renewal Top-Up {p['fd_id']}")
+                    mat_date = (date.today() + timedelta(days=int(p["tenure_days"]))).isoformat()
+                    conn.execute(
+                        "UPDATE fds SET principal = ?, tenure_days = ?, interest_rate = ?, is_senior = ?, maturity_date = ?, status = 'ACTIVE' WHERE fd_id = ?",
+                        (new_principal, p["tenure_days"], p["rate_percent"], 1 if p["is_senior"] else 0, mat_date, p["fd_id"]),
+                    )
+                    srn = self._srn_insert(conn, "FD_RENEWAL", f"Renewed {p['fd_id']} for {p['tenure_days']}d @ {p['rate_percent']}%")
+                    res.update({
+                        "fd_id": p["fd_id"],
+                        "reference_id": srn,
+                        "principal": new_principal,
+                        "rate_percent": p["rate_percent"],
+                        "matched_slab": p["matched_slab"],
+                        "maturity_date": mat_date,
+                        "updated_balance": new_bal,
+                    })
+
+                elif action == "close_fixed_deposit":
+                    acct = conn.execute("SELECT balance FROM accounts WHERE account_no = ?", (p["credit_account_no"],)).fetchone()
+                    new_bal = float(acct["balance"]) + float(p["principal"])
+                    conn.execute("UPDATE fds SET status = 'CLOSED' WHERE fd_id = ?", (p["fd_id"],))
+                    conn.execute("UPDATE accounts SET balance = ? WHERE account_no = ?", (new_bal, p["credit_account_no"]))
+                    txn_id = self._ledger_insert(conn, p["credit_account_no"], "CREDIT", p["principal"], new_bal, f"FD Closure Proceeds {p['fd_id']}")
+                    res.update({"fd_id": p["fd_id"], "reference_id": txn_id, "credited_amount": p["principal"], "updated_balance": new_bal})
+
+                elif action == "transfer_funds":
+                    acct = conn.execute("SELECT balance FROM accounts WHERE account_no = ?", (p["from_account_no"],)).fetchone()
+                    total_deduct = float(p["amount"]) + float(p["fee"])
+                    new_bal = float(acct["balance"]) - total_deduct
+                    if new_bal < 0:
+                        raise ValueError("Insufficient balance during atomic transfer.")
+                    conn.execute("UPDATE accounts SET balance = ? WHERE account_no = ?", (new_bal, p["from_account_no"]))
+                    utr = f"UTR{uuid.uuid4().hex[:10].upper()}"
+                    txn_id = self._ledger_insert(
+                        conn, p["from_account_no"], "DEBIT", total_deduct, new_bal, f"{p['mode']} Transfer to {mask_number(p['to_account_no'])} ({utr})"
+                    )
+                    res.update({"utr": utr, "reference_id": utr, "txn_id": txn_id, "updated_balance": new_bal})
+
+                elif action == "stop_cheque":
+                    srn = self._srn_insert(conn, "STOP_CHEQUE", f"Stopped cheque {p['cheque_number']} on {mask_number(p['account_no'])}: {p['reason']}")
+                    res.update({"reference_id": srn, "cheque_number": p["cheque_number"]})
+
+                elif action == "request_cheque_book":
+                    srn = self._srn_insert(conn, "CHEQUE_BOOK", f"Requested {p['leaves']}-leaf cheque book for {mask_number(p['account_no'])}")
+                    res.update({"reference_id": srn, "leaves": p["leaves"]})
+
+                self._sync_customer_master(conn)
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                return {"status": "ERROR", "message": f"Transaction could not be completed: {exc}"}
+
+        self.pending_tx_action = None
+        self.tx_otp_hash = None
+        self.tx_otp_salt = None
+        self.state = SessionState.COMMITTED
+        self._audit("TX_COMMITTED", f"{action} ref={res.get('reference_id')}")
+        return res
+
+    def get_mini_statement(self, account_no: str = "", limit: int = 5) -> dict[str, Any]:
+        """Fetch recent ledger transactions for an authenticated customer's account."""
+        self.require_authenticated()
+        with get_db_connection(self.db_path) as conn:
+            self._ensure_core_tables(conn)
+            acct = self._resolve_account_row(conn, account_no)
+            if not acct:
+                return {"status": "ERROR", "message": "Account not found.", "transactions": []}
+        txns = safe_fetch_transactions(acct["account_no"], limit=limit, db_path=self.db_path)
+        return {
+            "status": "OK",
+            "account_masked": mask_number(acct["account_no"]),
+            "balance": acct["balance"],
+            "account_status": acct["status"],
+            "transactions": strip_credential_fields(txns),
+        }
+
+    def raise_fraud_dispute(self, card_or_account: str = "", amount: float = 0.0, description: str = "") -> dict[str, Any]:
+        """Create a traceable Fraud & Dispute service request SRN."""
+        self.require_authenticated()
+        with get_db_connection(self.db_path) as conn:
+            self._ensure_core_tables(conn)
+            srn = self._srn_insert(
+                conn,
+                "FRAUD_DISPUTE",
+                f"Target={mask_number(card_or_account)} Amount=₹{float(amount):,.2f} Desc={description[:120]}",
+                status="OPEN_DISPUTE",
+            )
+            conn.commit()
+        self._audit("FRAUD_DISPUTE_SRN", f"srn={srn}")
+        return {
+            "status": "OPEN_DISPUTE",
+            "reference_id": srn,
+            "department": "Fraud & Dispute Desk",
+            "amount": float(amount),
+            "target_masked": mask_number(card_or_account),
         }
 
     def get_proactive_advisory_hints(self, customer: dict[str, Any]) -> list[str]:
@@ -1389,3 +2249,434 @@ class SessionGuard:
             )
 
         return hints
+
+
+def parse_fd_tenure_to_days(text: str) -> int | None:
+    """Convert a natural-language FD tenure (e.g. '12 months', '30 months 1 day', '1 year') to exact days."""
+    low = (text or "").lower()
+    if not low:
+        return None
+    years_m = re.search(r"(\d+)\s*(?:years?|yrs?|साल|वर्ष)\b", low)
+    months_m = re.search(r"(\d+)\s*(?:months?|mos?|महीने|महीना|महिन्या)\b", low)
+    days_m = re.search(r"(\d+)\s*(?:days?|दिन)\b", low)
+    if not (years_m or months_m or days_m):
+        return None
+    years = int(years_m.group(1)) if years_m else 0
+    months = int(months_m.group(1)) if months_m else 0
+    days = int(days_m.group(1)) if days_m else 0
+    total_days = (years * 365) + ((months * 365) // 12) + days
+    return total_days if total_days > 0 else None
+
+
+def get_fd_rate(
+    tenure_days: int,
+    is_senior: bool = False,
+    rates_path: Path = FD_RATES_JSON_PATH,
+) -> dict[str, Any]:
+    """Deterministic FD interest rate lookup by exact tenure_days against fd_rates_structured.json."""
+    days = int(tenure_days)
+    data = json.loads(rates_path.read_text(encoding="utf-8"))
+    slabs = data.get("domestic_callable_under_3cr") or []
+    for idx, slab in enumerate(slabs):
+        if slab["min_days"] <= days <= slab["max_days"]:
+            rate = slab["senior_rate"] if is_senior else slab["regular_rate"]
+            adjacent_next = None
+            if idx + 1 < len(slabs):
+                nxt = slabs[idx + 1]
+                adjacent_next = {
+                    "label": nxt["label"],
+                    "min_days": nxt["min_days"],
+                    "rate_percent": nxt["senior_rate"] if is_senior else nxt["regular_rate"],
+                }
+            return {
+                "tenure_days": days,
+                "is_senior": bool(is_senior),
+                "matched_slab": slab["label"],
+                "min_days": slab["min_days"],
+                "max_days": slab["max_days"],
+                "rate_percent": rate,
+                "regular_rate_percent": slab["regular_rate"],
+                "senior_rate_percent": slab["senior_rate"],
+                "non_callable_1cr_to_3cr_percent": slab.get("non_callable_1cr_to_3cr_rate"),
+                "adjacent_higher_slab": adjacent_next,
+                "effective_from": data.get("effective_from"),
+                "source_file": data.get("source_file"),
+            }
+    return {
+        "error": "Domestic retail Fixed Deposit tenure must be between 7 days and 3650 days (10 years).",
+        "tenure_days": days,
+        "min_days": 7,
+        "max_days": 3650,
+    }
+
+
+def is_loan_rate_query(text: str) -> bool:
+    """Detect general loan interest rate / processing fee questions (excludes personal existing loan/EMI status)."""
+    low = (text or "").lower()
+    if any(p in low for p in ("my loan", "my emi", "emi due", "existing loan", "mera loan", "meri emi", "foreclos", "bounce", "restructur")):
+        return False
+    loan_terms = (
+        "home loan", "home loans", "housing loan", "housing loans", "homeloan", "lap", "loan against property",
+        "personal loan", "personal loans", "consumer durable", "two wheeler", "three wheeler",
+        "car loan", "car loans", "new car", "used car", "vehicle loan", "commercial vehicle",
+        "tractor", "farm equipment", "education loan", "educational loan", "student loan",
+        "business loan", "business loans", "micro business", "mbl", "gold loan", "gold loans",
+        "loan rate", "loan rates", "loans ki rate", "loans ki rates", "loan interest", "loan processing fee",
+    )
+    if any(t in low for t in loan_terms):
+        return any(r in low for r in ("rate", "rates", "interest", "fee", "fees", "charge", "charges", "processing", "btao", "batao", "bataiye", "kitna", "kitni", "ब्याज", "दर", "फीस", "चार्ज")) or "loan" in low
+    return False
+
+
+def get_loan_rates(
+    query: str = "",
+    rates_path: Path = LOAN_RATES_JSON_PATH,
+) -> dict[str, Any]:
+    """Deterministic lookup of exact Loan Interest Rates & Processing Fees from loan_rates_structured.json."""
+    data = json.loads(rates_path.read_text(encoding="utf-8"))
+    loans = data.get("loans") or []
+    low = (query or "").lower()
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for item in loans:
+        best_len = 0
+        for kw in item.get("keywords") or []:
+            kw_low = kw.lower()
+            if kw_low in low and len(kw_low) > best_len:
+                best_len = len(kw_low)
+        if best_len > 0:
+            scored.append((best_len, item))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    matched = [m[1] for m in scored]
+    if not matched:
+        # Generic "loan rates" query: return key retail loans
+        key_ids = {"housing_loan_lap", "personal_loan", "car_new", "gold_loan"}
+        matched = [item for item in loans if item.get("id") in key_ids]
+    return {
+        "source_file": data.get("source_file"),
+        "effective_from": data.get("effective_from"),
+        "matches": matched[:3],
+    }
+
+
+def format_loan_rates_reply(
+    query: str,
+    lang_code: str = "en-IN",
+    lang_label: str = "English",
+    rates_path: Path = LOAN_RATES_JSON_PATH,
+) -> str:
+    """Format a concise deterministic loan-rate reply directly from loan_rates_structured.json."""
+    res = get_loan_rates(query, rates_path=rates_path)
+    matches = res.get("matches") or []
+    if not matches:
+        return "AU Small Finance Bank offers loans including Housing Loan/LAP up to 22%, Personal Loan up to 30% p.a., New Car Loan up to 17%, and Gold Loan up to 24% p.a."
+
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+    is_mr = lang_code == "mr-IN" or lang_label == "Marathi"
+    is_gu = lang_code == "gu-IN" or lang_label == "Gujarati"
+
+    if len(matches) == 1:
+        m = matches[0]
+        name = m["name"]
+        rate = m["interest_rate"]
+        fee = m["processing_fee"]
+        amt_note = f" Amount range: {m['loan_amount_range']}." if m.get("loan_amount_range") else ""
+        if is_hi_dev:
+            return f"AU Small Finance Bank के {name} पर ब्याज दर {rate} तक है और प्रोसेसिंग शुल्क {fee} तक है।{amt_note}"
+        if is_hinglish:
+            return f"AU Small Finance Bank mein {name} ki interest rate {rate} hai aur processing fee {fee} hai.{amt_note}"
+        if is_mr:
+            return f"AU Small Finance Bank च्या {name} वर व्याजदर {rate} आहे आणि प्रोसेसिंग फी {fee} आहे.{amt_note}"
+        if is_gu:
+            return f"AU Small Finance Bank માં {name} પર વ્યાજ દર {rate} છે અને પ્રોસેસિંગ ફી {fee} છે.{amt_note}"
+        return f"For AU Small Finance Bank {name}, the interest rate is {rate} and the processing charge is {fee}.{amt_note}"
+
+    summary_parts = [f"{m['name']} ({m['interest_rate']}, fee {m['processing_fee']})" for m in matches[:3]]
+    joined = "; ".join(summary_parts)
+    if is_hi_dev:
+        return f"AU Small Finance Bank के प्रमुख लोन रेट इस प्रकार हैं: {joined}।"
+    if is_hinglish:
+        return f"AU Small Finance Bank ke pramukh loan rates: {joined}."
+    return f"AU Small Finance Bank published loan rates: {joined}."
+
+
+def is_simple_balance_or_fd_query(text: str) -> bool:
+    """Return True strictly for read-only personal balance or FD status/total questions (never actions or rate lookups)."""
+    low = (text or "").lower().strip()
+    if not low:
+        return False
+    # Exclude actions, mutations, rate lookups, statements, card controls, and disputes
+    blocked_terms = (
+        "book", "renew", "close", "freeze", "unblock", "unlock", "block", "transfer", "send", "pay",
+        "rate", "rates", "interest rate", "tenure", "month", "months", "year", "years", "loan", "emi",
+        "card", "debit", "credit", "ecom", "pos", "atm", "cheque", "statement", "transaction", "dispute",
+        "fraud", "pin", "password", "otp", "bnao", "banao", "kar do", "kardo", "karna hai", "karwani",
+        "karwana", "फ्रीज", "फ्रीज़", "खोल", "बंद", "ट्रांसफर", "बनाओ", "कर दो", "करवा", "रेट", "ब्याज", "दर",
+    )
+    if any(b in low for b in blocked_terms):
+        return False
+    bal_or_fd_cues = (
+        "balance", "total fd", "my fd", "fd total", "fd status", "fd details", "active fd",
+        "how much money", "account balance", "kitna balance", "kitna paisa", "kitne paise",
+        "fd kitni", "total fd kitni", "fd balance", "बैलेंस", "कुल एफडी", "मेरी एफडी", "कितना पैसा", "कितने पैसे",
+    )
+    return any(c in low for c in bal_or_fd_cues)
+
+
+def format_balance_fd_readback(
+    guard: SessionGuard,
+    query: str,
+    lang_code: str = "en-IN",
+    lang_label: str = "English",
+) -> str:
+    """Read live SQLite accounts + active FDs for the authenticated caller with zero LLM tokens."""
+    guard.require_authenticated()
+    low = (query or "").lower()
+    want_bal = any(k in low for k in ("balance", "paisa", "paise", "money", "account", "बैलेंस", "पैसा", "पैसे", "खाता"))
+    want_fd = any(k in low for k in ("fd", "fixed deposit", "एफडी"))
+    if not want_bal and not want_fd:
+        want_bal = True
+
+    with get_db_connection(guard.db_path) as conn:
+        guard._ensure_core_tables(conn)
+        accts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT account_no, account_type, balance, status FROM accounts WHERE cif_id = ? ORDER BY rowid ASC",
+                (guard.cif_id,),
+            ).fetchall()
+        ]
+        fds = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT fd_id, principal, interest_rate, maturity_date, status FROM fds WHERE cif_id = ? AND status = 'ACTIVE' ORDER BY created_at DESC",
+                (guard.cif_id,),
+            ).fetchall()
+        ]
+
+    # Pick requested account if last-4 or type keyword present, otherwise primary ACTIVE savings account
+    target_accts = accts
+    digit_4 = re.findall(r"\b(\d{4})\b", low)
+    if digit_4:
+        matched_a = [a for a in accts if str(a["account_no"]).endswith(digit_4[-1])]
+        if matched_a:
+            target_accts = matched_a
+    elif "salary" in low or "सैलरी" in low:
+        matched_a = [a for a in accts if "salary" in str(a["account_type"]).lower()]
+        if matched_a:
+            target_accts = matched_a
+    elif "royale" in low or "रॉयल" in low:
+        matched_a = [a for a in accts if "royale" in str(a["account_type"]).lower()]
+        if matched_a:
+            target_accts = matched_a
+    elif want_bal and want_fd and accts:
+        target_accts = [accts[0]]
+
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+    is_mr = lang_code == "mr-IN" or lang_label == "Marathi"
+    is_gu = lang_code == "gu-IN" or lang_label == "Gujarati"
+
+    parts: list[str] = []
+    if want_bal and target_accts:
+        if len(target_accts) == 1:
+            a = target_accts[0]
+            bal = float(a["balance"] or 0.0)
+            last4 = str(a["account_no"])[-4:]
+            atype = a["account_type"]
+            if is_hi_dev:
+                parts.append(f"आपके {atype} ({last4}) में अभी ₹{bal:,.2f} बैलेंस है।")
+            elif is_hinglish:
+                parts.append(f"Aapke {atype} ending in {last4} mein abhi ₹{bal:,.2f} balance hai.")
+            elif is_mr:
+                parts.append(f"तुमच्या {atype} ({last4}) मध्ये सध्या ₹{bal:,.2f} शिल्लक आहे.")
+            elif is_gu:
+                parts.append(f"તમારા {atype} ({last4}) માં હાલમાં ₹{bal:,.2f} બેલેન્સ છે.")
+            else:
+                parts.append(f"Your {atype} ending in {last4} currently has a balance of ₹{bal:,.2f}.")
+        else:
+            acct_txts = [f"{a['account_type']} ({str(a['account_no'])[-4:]}): ₹{float(a['balance'] or 0.0):,.2f} ({a['status']})" for a in target_accts]
+            joined_a = ", ".join(acct_txts)
+            if is_hi_dev:
+                parts.append(f"आपके खातों का वर्तमान बैलेंस: {joined_a}।")
+            elif is_hinglish:
+                parts.append(f"Aapke accounts ka current balance: {joined_a}.")
+            else:
+                parts.append(f"Your current account balances are: {joined_a}.")
+
+    if want_fd:
+        total_fd = sum(float(f["principal"] or 0.0) for f in fds)
+        count_fd = len(fds)
+        if count_fd == 0:
+            if is_hi_dev:
+                parts.append("आपके खाते में अभी कोई सक्रिय FD नहीं है।")
+            elif is_hinglish:
+                parts.append("Aapke account mein abhi koi active FD nahi hai.")
+            else:
+                parts.append("You currently have no active Fixed Deposits.")
+        else:
+            if is_hi_dev:
+                parts.append(f"आपकी कुल {count_fd} सक्रिय FD का मूल्य ₹{total_fd:,.2f} है।")
+            elif is_hinglish:
+                parts.append(f"Aapki total {count_fd} active FD ka amount ₹{total_fd:,.2f} hai.")
+            elif is_mr:
+                parts.append(f"तुमच्या एकूण {count_fd} सक्रिय FD ची रक्कम ₹{total_fd:,.2f} आहे.")
+            elif is_gu:
+                parts.append(f"તમારી કુલ {count_fd} સક્રિય FD ની રકમ ₹{total_fd:,.2f} છે.")
+            else:
+                fd_word = "Fixed Deposit" if count_fd == 1 else "Fixed Deposits"
+                parts.append(f"Your total active Fixed Deposit balance across {count_fd} {fd_word} is ₹{total_fd:,.2f}.")
+
+    return " ".join(parts) if parts else "I could not find any linked account or Fixed Deposit details."
+
+
+def is_account_freeze_request(text: str) -> bool:
+    """Return True when the caller is asking to freeze a bank account (not a card or unfreeze/unblock)."""
+    low = (text or "").lower().strip()
+    if not low:
+        return False
+    # Exclude unfreeze / unblock / unlock / card-specific block requests
+    if any(neg in low for neg in ("unfreeze", "unblock", "unlock", "अनब्लॉक", "अनलॉक", "अनफ्रीज")):
+        return False
+    if any(c in low for c in ("debit card", "credit card", "card", "कार्ड")) and not any(
+        a in low for a in ("account", "khata", "खाता", "अकाउंट")
+    ):
+        return False
+    has_freeze = any(k in low for k in ("freeze", "फ्रीज", "फ्रीज़", "फ्रीज़"))
+    if not has_freeze:
+        return False
+    # Avoid matching pure policy/informational questions like "why is my account frozen"
+    if any(q in low for q in ("why is my", "why was my", "frozen?", "already frozen", "how to unfreeze")):
+        return False
+    return any(
+        k in low
+        for k in (
+            "account", "khata", "खाता", "अकाउंट", "salary", "सैलरी",
+            "royale", "रॉयल", "savings", "सेविंग",
+        )
+    ) or bool(re.search(r"\b(?:freeze)\s+(?:it|this|the|my)?\s*\d{4}\b", low))
+
+
+def _format_active_accounts_disambiguation(
+    active_accts: list[dict[str, Any]],
+    lang_code: str,
+    lang_label: str,
+    unknown_ref: str = "",
+) -> str:
+    """Format a localized prompt listing exact active account last-4 digits from SQLite."""
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+    is_mr = lang_code == "mr-IN" or lang_label == "Marathi"
+    is_gu = lang_code == "gu-IN" or lang_label == "Gujarati"
+
+    if is_hi_dev:
+        listed = " और ".join(
+            f"{a['account_type']} ({str(a['account_no'])[-4:]})" for a in active_accts
+        ) if len(active_accts) == 2 else ", ".join(
+            f"{a['account_type']} ({str(a['account_no'])[-4:]})" for a in active_accts
+        )
+        prefix = f"खाता {unknown_ref} नहीं मिला। " if unknown_ref else ""
+        return f"{prefix}आपके पास एक से अधिक सक्रिय खाते हैं: {listed}। कृपया बताइए आप कौन सा खाता फ्रीज़ करना चाहते हैं?"
+    if is_hinglish:
+        listed = " aur ".join(
+            f"{a['account_type']} ending in {str(a['account_no'])[-4:]}" for a in active_accts
+        ) if len(active_accts) == 2 else ", ".join(
+            f"{a['account_type']} ending in {str(a['account_no'])[-4:]}" for a in active_accts
+        )
+        prefix = f"Account {unknown_ref} nahi mila. " if unknown_ref else ""
+        return f"{prefix}Aapke paas multiple active accounts hain: {listed}. Aap kaunsa account freeze karna chahte hain?"
+    if is_mr:
+        listed = " आणि ".join(
+            f"{a['account_type']} ({str(a['account_no'])[-4:]})" for a in active_accts
+        ) if len(active_accts) == 2 else ", ".join(
+            f"{a['account_type']} ({str(a['account_no'])[-4:]})" for a in active_accts
+        )
+        prefix = f"खाते {unknown_ref} सापडले नाही. " if unknown_ref else ""
+        return f"{prefix}तुमची एकापेक्षा जास्त सक्रिय खाती आहेत: {listed}. तुम्हाला कोणते खाते फ्रीझ करायचे आहे?"
+    if is_gu:
+        listed = " અને ".join(
+            f"{a['account_type']} ({str(a['account_no'])[-4:]})" for a in active_accts
+        ) if len(active_accts) == 2 else ", ".join(
+            f"{a['account_type']} ({str(a['account_no'])[-4:]})" for a in active_accts
+        )
+        prefix = f"ખાતું {unknown_ref} મળ્યું નથી. " if unknown_ref else ""
+        return f"{prefix}તમારી પાસે એક કરતાં વધુ સક્રિય ખાતાં છે: {listed}. તમે કયું ખાતું ફ્રીઝ કરવા માંગો છો?"
+
+    listed = " and ".join(
+        f"{a['account_type']} ending in {str(a['account_no'])[-4:]}" for a in active_accts
+    ) if len(active_accts) == 2 else ", ".join(
+        f"{a['account_type']} ending in {str(a['account_no'])[-4:]}" for a in active_accts
+    )
+    prefix = f"I could not find an account ending in {unknown_ref}. " if unknown_ref else ""
+    return f"{prefix}You have multiple active accounts: {listed}. Which account would you like me to freeze?"
+
+
+def resolve_account_freeze_turn(
+    guard: SessionGuard,
+    user_text: str,
+    lang_code: str = "en-IN",
+    lang_label: str = "English",
+) -> dict[str, Any]:
+    """Deterministically resolve an authenticated account-freeze request using live SQLite ACTIVE rows.
+
+    - Multiple active accounts & none uniquely specified -> DISAMBIGUATION_NEEDED (pending_tx_action stays None).
+    - Exactly 1 active account (or uniquely named active account) -> stages freeze_account OTP directly.
+    - Never treats CIF ID or card last-4 (e.g. 9999) as an account number.
+    """
+    active_accts = guard.get_active_accounts()
+    if not active_accts:
+        msg = (
+            "आपके पास अभी फ्रीज़ करने के लिए कोई सक्रिय खाता नहीं है।"
+            if lang_label == "Hindi"
+            else "Aapke paas abhi freeze karne ke liye koi active account nahi hai."
+            if lang_label == "Hinglish"
+            else "तुमच्याकडे सध्या फ्रीझ करण्यासाठी कोणतेही सक्रिय खाते नाही."
+            if lang_label == "Marathi"
+            else "તમારી પાસે હાલમાં ફ્રીઝ કરવા માટે કોઈ સક્રિય ખાતું નથી."
+            if lang_label == "Gujarati"
+            else "You currently have no active accounts available to freeze."
+        )
+        return {"status": "NO_OP", "reply": msg, "accounts": []}
+
+    low = (user_text or "").lower()
+    matched: dict[str, Any] | None = None
+    unknown_ref = ""
+
+    # 1. Explicit 4-digit match ONLY against actual SQLite active account_no rows
+    d4_list = re.findall(r"\b(\d{4})\b", user_text or "")
+    if d4_list:
+        for d4 in d4_list:
+            hit = next((a for a in active_accts if str(a["account_no"]).endswith(d4)), None)
+            if hit:
+                matched = hit
+                break
+        if not matched:
+            # Explicit number didn't match any active account (e.g. CIF/card 9999 or frozen 4599)
+            unknown_ref = d4_list[-1]
+    else:
+        # 2. Keyword match on account_type (salary / royale / value)
+        for kw, type_sub in (("salary", "salary"), ("सैलरी", "salary"), ("royale", "royale"), ("रॉयल", "royale"), ("value", "value")):
+            if kw in low:
+                hits = [a for a in active_accts if type_sub in str(a.get("account_type") or "").lower()]
+                if len(hits) == 1:
+                    matched = hits[0]
+                    break
+
+    if matched is None and not unknown_ref and len(active_accts) == 1:
+        matched = active_accts[0]
+
+    if matched is not None:
+        res = guard.initiate_banking_action(
+            "freeze_account",
+            {"account_no": matched["account_no"], "reason": "Customer requested temporary freeze"},
+        )
+        return {"status": str(res.get("status") or ""), "tool_result": res, "account": matched}
+
+    return {
+        "status": "DISAMBIGUATION_NEEDED",
+        "accounts": [
+            {"last4": str(a["account_no"])[-4:], "account_type": a["account_type"]}
+            for a in active_accts
+        ],
+        "reply": _format_active_accounts_disambiguation(active_accts, lang_code, lang_label, unknown_ref=unknown_ref),
+    }

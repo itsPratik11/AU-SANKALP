@@ -21,12 +21,19 @@ from backend.database import (
 from backend.main import (
     SYSTEM_PROMPT,
     _ask_escalation_reason_prompt,
+    _block_fake_otp_reply,
+    _build_trimmed_groq_messages,
     _credential_refusal_reply,
+    _enforce_consistent_script,
     _execute_tool,
+    _get_groq_async_client,
+    _get_sarvam_async_client,
     _handle_transfer_confirm_turn,
     _handle_unclear_turn,
     _inactivity_checkin_reply,
     _inactivity_timeout_reply,
+    _is_trivial_non_rag_turn,
+    _load_authenticated_context,
     _natural_goodbye_reply,
     _need_other_help_suffix,
     _new_account_process_reply,
@@ -44,8 +51,18 @@ from backend.rag_retriever import get_retriever
 from backend.session_guard import (
     SessionGuard,
     SessionState,
+    compute_is_senior,
+    format_balance_fd_readback,
+    format_loan_rates_reply,
+    get_fd_rate,
+    get_loan_rates,
+    is_account_freeze_request,
+    is_loan_rate_query,
+    is_simple_balance_or_fd_query,
     normalize_spoken_digits,
+    parse_fd_tenure_to_days,
     redact_sensitive_text,
+    resolve_account_freeze_turn,
     strip_credential_fields,
 )
 
@@ -383,7 +400,7 @@ def _run_kb_trap_and_regression_checks(retriever: Any) -> dict[str, bool]:
     checks["no_repeated_otp_post_auth"] = (
         g_cif.can_lookup_personal_data()
         and g_otp.can_lookup_personal_data()
-        and "NEVER ask for mobile number, CIF ID, or OTP again" in SYSTEM_PROMPT
+        and "NEVER ask for mobile number, CIF ID, or login OTP again" in SYSTEM_PROMPT
     )
 
     # 10. Two wrong mobile numbers -> OFFER_NEW_ACCOUNT -> Yes (Digital Savings KB) / No (localized reset)
@@ -649,6 +666,22 @@ def _run_kb_trap_and_regression_checks(retriever: Any) -> dict[str, bool]:
     err2_hi = _technical_error_fallback(g_err, "hi-IN", "Hindi")
     g_err.reset_tech_errors()
 
+    from backend.main import _sanitize_history_tool_pairs
+    from backend.session_guard import normalize_cif_id, parse_indian_amount
+
+    err_en_locked = SessionGuard(session_id="bench-err-en")
+    err_en_locked.preferred_language = "en-IN"
+    err_en_locked.preferred_language_label = "English"
+    err_en_locked.language_locked = True
+    err_en_msg = _technical_error_fallback(err_en_locked, "hi-IN", "Hindi")
+    corrupted_hist = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"id": "orphan_1", "type": "function", "function": {"name": "foo", "arguments": "{}"}}]},
+        {"role": "user", "content": "next"},
+        {"role": "tool", "tool_call_id": "orphan_2", "content": "{}"},
+    ]
+    repaired_hist = _sanitize_history_tool_pairs(corrupted_hist)
+
     checks["hindi_call_regression_fixes"] = (
         emp_direct
         and g_hi_emp.state == SessionState.ASK_ESCALATION_REASON
@@ -661,8 +694,356 @@ def _run_kb_trap_and_regression_checks(retriever: Any) -> dict[str, bool]:
         and not g_hi_tc.awaiting_transfer_confirm
         and err1_hi == "माफ़ कीजिए, अभी थोड़ी तकनीकी दिक्कत आ गई थी—क्या आप कृपया अपना सवाल दोबारा बोल सकते हैं?"
         and "specialist" not in err1_hi.lower()
-        and "AU 0101 App" in err2_hi
+        and err2_hi == "माफ़ कीजिए, अभी थोड़ी तकनीकी दिक्कत आ गई थी—क्या आप कृपया अपना सवाल दोबारा बोल सकते हैं?"
+        and not re.search(r"[\u0900-\u097F]", err_en_msg)
+        and parse_indian_amount("1 lakh") == 100000.0
+        and parse_indian_amount("₹1,00,000") == 100000.0
+        and normalize_cif_id("9999") == "CIF9999"
+        and [m.get("role") for m in repaired_hist] == ["user", "user"]
         and g_err.tech_error_count == 0
+    )
+
+    # 16. Deterministic get_fd_rate boundary lookup
+    d_12m = parse_fd_tenure_to_days("FD rate for 12 months")
+    d_30m = parse_fd_tenure_to_days("FD rate for 30 months")
+    r_12m = get_fd_rate(d_12m or 0, is_senior=False)
+    r_12m_sr = get_fd_rate(365, is_senior=True)
+    r_12m1d = get_fd_rate(366, is_senior=False)
+    r_30m = get_fd_rate(d_30m or 0, is_senior=False)
+    r_30m_900 = get_fd_rate(900, is_senior=False)
+    r_30m1d = get_fd_rate(913, is_senior=False)
+    r_36m_sr = get_fd_rate(1095, is_senior=True)
+    r_oob = get_fd_rate(3, is_senior=False)
+    tool_fd = json.loads(_execute_tool("get_fd_rate", {"tenure_days": 365, "is_senior": False}, SessionGuard("bench-fd-tool"), []))
+    checks["deterministic_fd_rate_lookup"] = (
+        d_12m == 365
+        and d_30m == 912
+        and r_12m["rate_percent"] == 6.35
+        and r_12m["matched_slab"] == "6 Months 1 Day to 12 Months"
+        and r_12m_sr["rate_percent"] == 6.85
+        and r_12m1d["rate_percent"] == 7.1
+        and r_30m["rate_percent"] == 7.1
+        and r_30m["matched_slab"] == "24 Months 1 Day to 30 Months"
+        and r_30m_900["rate_percent"] == 7.1
+        and r_30m1d["rate_percent"] == 7.25
+        and r_36m_sr["rate_percent"] == 7.75
+        and "error" in r_oob
+        and tool_fd.get("rate_percent") == 6.35
+    )
+
+    # 17. Language Lock Persistence (Hindi switch never drifts back to Marathi on replies or error fallback)
+    g_lang = SessionGuard(session_id="bench-lang-lock")
+    c_sw, l_sw, locked_sw = _resolve_sticky_language("Please speak in Hindi", "en-IN", "en-IN", "English", False, guard=g_lang)
+    # Subsequent >3-word sentence with Marathi-ish STT hint ('mr-IN') & shared Devanagari tokens stays strictly 'hi-IN'/'Hindi'
+    c_next, l_next, _ = _resolve_sticky_language("मेरा फिक्स्ड डिपॉजिट नवीनीकरण करा", "mr-IN", c_sw, l_sw, locked_sw, guard=g_lang)
+    err_locked_hi = _technical_error_fallback(g_lang, c_next, l_next)
+    checks["language_lock_persistence"] = (
+        g_lang.language_locked
+        and c_sw == "hi-IN" and l_sw == "Hindi"
+        and c_next == "hi-IN" and l_next == "Hindi"
+        and err_locked_hi == "माफ़ कीजिए, अभी थोड़ी तकनीकी दिक्कत आ गई थी—क्या आप कृपया अपना सवाल दोबारा बोल सकते हैं?"
+    )
+
+    # 18. Core Banking Stateful Operations, Transaction OTP & Preconditions
+    with get_db_connection(DB_PATH) as bconn:
+        from backend.database import seed_core_banking_from_customer_master
+        seed_core_banking_from_customer_master(bconn, force_reset=True)
+
+    g_cb = SessionGuard(session_id="bench-core-banking")
+    g_cb.start_verification("Check my balance")
+    m_cb = g_cb.lookup_mobile("9876543210")
+    if m_cb:
+        g_cb.record_mobile_match(m_cb[0], m_cb[1])
+    g_cb.authenticate_via_cif("CIF9999")
+
+    # (a) FD booking + Transaction OTP -> deducts balance + creates FD + ledger row
+    pre_bal = g_cb.get_mini_statement("100099994521")["balance"]
+    fd_init = json.loads(_execute_tool("book_fixed_deposit", {"account_no": "100099994521", "amount": 10000, "tenure_days": 365}, g_cb, []))
+    fd_commit = json.loads(_execute_tool("confirm_transaction_otp", {"otp": "123456"}, g_cb, []))
+    # FD renewal without explicit fd_id (no crash, resolves active FD) + OTP
+    ren_init = json.loads(_execute_tool("renew_fixed_deposit", {"tenure_days": "12 months"}, g_cb, []))
+    ren_commit = json.loads(_execute_tool("confirm_transaction_otp", {"otp": "123456"}, g_cb, []))
+
+    # (b) Blocked card rejects controls; permanently blocked rejects unblock & offers replacement
+    ctrl_blocked = json.loads(_execute_tool("update_card_controls", {"card_last4": "4455", "channel": "ecom", "enabled": True}, g_cb, []))
+    perm_unblock = json.loads(_execute_tool("unblock_card", {"card_last4": "5566"}, g_cb, []))
+
+    # (c) Expired TEMP_BLOCKED card (4455, 2025-01-01) eligible for OTP unblock; future/FROZEN rejected with reason & date
+    exp_unblock_init = json.loads(_execute_tool("unblock_card", {"card_last4": "4455"}, g_cb, []))
+    exp_unblock_commit = json.loads(_execute_tool("confirm_transaction_otp", {"otp": "123456"}, g_cb, []))
+    fut_card_rej = json.loads(_execute_tool("unblock_card", {"card_last4": "7788"}, g_cb, []))
+    frozen_acct_rej = json.loads(_execute_tool("unblock_account", {"account_no": "100099994599"}, g_cb, []))
+    frozen_tx_rej = json.loads(_execute_tool("transfer_funds", {"from_account_no": "100099994599", "to_account_no": "99990001", "amount": 500}, g_cb, []))
+
+    # (d) Active transfer + mini statement + stop cheque + cheque book + fraud dispute SRN
+    trf_init = json.loads(_execute_tool("transfer_funds", {"from_account_no": "100099994521", "to_account_no": "99990001", "amount": 2000, "mode": "IMPS", "fee": 5}, g_cb, []))
+    trf_commit = json.loads(_execute_tool("confirm_transaction_otp", {"otp": "123456"}, g_cb, []))
+    mini_st = json.loads(_execute_tool("get_mini_statement", {"account_no": "100099994521", "limit": 5}, g_cb, []))
+    dispute_res = json.loads(_execute_tool("raise_fraud_dispute", {"card_or_account": "9999", "amount": 8499, "description": "Unauthorized ECOM"}, g_cb, []))
+
+    # Reset clean baseline mock data (customer_master + relational tables) so trial account stays pristine
+    from backend.db_loader import _upsert_trial_customer
+    with get_db_connection(DB_PATH) as bconn:
+        _upsert_trial_customer(bconn)
+        seed_core_banking_from_customer_master(bconn, force_reset=True)
+
+    checks["core_banking_stateful_and_tx_otp"] = (
+        fd_init.get("status") == "PENDING_TRANSACTION_OTP"
+        and fd_commit.get("status") == "COMMITTED"
+        and fd_commit.get("rate_percent") == 6.35
+        and abs(float(fd_commit.get("updated_balance", 0)) - (float(pre_bal) - 10000.0)) < 0.01
+        and ren_init.get("status") == "PENDING_TRANSACTION_OTP"
+        and ren_commit.get("status") == "COMMITTED"
+        and ctrl_blocked.get("status") == "REJECTED"
+        and perm_unblock.get("status") == "REJECTED"
+        and perm_unblock.get("offer_replacement") is True
+        and exp_unblock_init.get("status") == "PENDING_TRANSACTION_OTP"
+        and exp_unblock_commit.get("status") == "COMMITTED"
+        and exp_unblock_commit.get("new_status") == "ACTIVE"
+        and fut_card_rej.get("status") == "REJECTED"
+        and "2028-12-31" in str(fut_card_rej.get("blocked_until"))
+        and frozen_acct_rej.get("status") == "REJECTED"
+        and "Compliance" in str(frozen_acct_rej.get("reason"))
+        and frozen_tx_rej.get("status") == "REJECTED"
+        and trf_init.get("status") == "PENDING_TRANSACTION_OTP"
+        and trf_commit.get("status") == "COMMITTED"
+        and str(trf_commit.get("utr", "")).startswith("UTR")
+        and len(mini_st.get("transactions") or []) >= 1
+        and dispute_res.get("status") == "OPEN_DISPUTE"
+    )
+
+    # Regression checks for the 6 live-chat fixes (garbled script, reasoning leak, 9999 CIF vs card, account freeze routing, inactivity lock, DOB is_senior)
+    hinglish_mix = _enforce_consistent_script("Salary account के बारे में जानकारी यहाँ हैं।", "Hinglish")
+    checks["garbled_output_sanitizer_bypass"] = (
+        "बारे" in hinglish_mix and "जानकारी" in hinglish_mix and "ke , se" not in hinglish_mix
+    )
+    reasoning_clean = _enforce_consistent_script(
+        "<think>Let's plan.</think> We need to finalize. The user hasn't responded. Aapka mobile verify ho gaya hai. Aapka mobile verify ho gaya hai.",
+        "Hinglish",
+    )
+    checks["reasoning_strip_and_dedupe"] = (
+        "We need to finalize" not in reasoning_clean
+        and "hasn't responded" not in reasoning_clean
+        and "<think>" not in reasoning_clean
+        and reasoning_clean.count("Aapka mobile verify ho gaya hai.") == 1
+    )
+    g_ent = SessionGuard(session_id="bench-entity-9999")
+    g_ent.start_verification("Check my balance")
+    g_ent.record_mobile_match("9876543210", "CIF9999")
+    ent_res = g_ent.update_entity_context("My CIF is 9999")
+    checks["cif_9999_and_account_freeze_no_escalation"] = (
+        ent_res is None
+        and not SessionGuard.is_critical_escalation_issue("Please freeze my salary account")
+        and not SessionGuard.is_critical_escalation_issue("Mera salary account freeze kar dijiye")
+        and SessionGuard.is_critical_escalation_issue("My account has a KYC freeze")
+    )
+    checks["inactivity_locked_language"] = (
+        "still there" in _inactivity_checkin_reply("en-IN", "English").lower()
+        and not re.search(r"[\u0900-\u097F]", _inactivity_checkin_reply("en-IN", "English"))
+    )
+    age_sr, flag_sr = compute_is_senior("1958-04-01")
+    age_non, flag_non = compute_is_senior("1996-05-14")
+    g_sr = SessionGuard(session_id="bench-dob-sr")
+    g_sr.start_verification("Check my balance")
+    g_sr.record_mobile_match("9876543210", "CIF9999")
+    g_sr.authenticate_via_cif("CIF9999")
+    ctx_sr = _load_authenticated_context(g_sr)
+    checks["auto_derive_is_senior_from_dob"] = (
+        flag_sr is True and (age_sr or 0) >= 60
+        and flag_non is False and (age_non or 0) < 60
+        and ctx_sr.get("is_senior") is False
+        and isinstance(ctx_sr.get("age"), int)
+    )
+
+    # Latency optimization checks (trivial RAG bypass, rolling 10-turn history trim, persistent clients, decoupled TTS WS event order)
+    g_triv = SessionGuard(session_id="bench-lat-triv")
+    checks["trivial_turn_rag_skip"] = (
+        _is_trivial_non_rag_turn("haan", g_triv)
+        and _is_trivial_non_rag_turn("yes", g_triv)
+        and _is_trivial_non_rag_turn("na", g_triv)
+        and _is_trivial_non_rag_turn("9876543210", g_triv)
+        and _is_trivial_non_rag_turn("CIF9999", g_triv)
+        and _is_trivial_non_rag_turn("123456", g_triv)
+        and not _is_trivial_non_rag_turn("What is the 1 year FD interest rate?", g_triv)
+    )
+    long_hist: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for i in range(15):
+        long_hist.append({"role": "user", "content": f"Turn {i}"})
+        long_hist.append({
+            "role": "assistant",
+            "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "search_knowledge_base", "arguments": "{}"}}],
+        })
+        long_hist.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": "{}"})
+        long_hist.append({"role": "assistant", "content": f"Reply {i}"})
+    trimmed = _build_trimmed_groq_messages(long_hist, g_triv, [{"role": "system", "content": "dir"}], max_turns=10)
+    checks["rolling_history_window_trim"] = (
+        trimmed[0]["role"] == "system"
+        and "[SESSION SUMMARY]" in trimmed[1]["content"]
+        and trimmed[2]["role"] == "user"
+        and trimmed[2]["content"] == "Turn 5"
+        and sum(1 for m in trimmed if m.get("role") == "user") == 10
+    )
+
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+
+    orig_warm = main_mod._WARMED_GREETING_TTS
+    orig_synth = main_mod._synthesize_tts
+
+    async def _mock_synth(text: str, language_code: str = "en-IN") -> dict[str, Any]:
+        return {"event": "tts_audio", "format": "wav", "text": text, "audio_base64": "UklGRg==", "audio_clips": []}
+
+    main_mod._WARMED_GREETING_TTS = {"event": "tts_audio", "format": "wav", "text": main_mod.GREETING_TEXT, "audio_base64": "UklGRg==", "audio_clips": []}
+    main_mod._synthesize_tts = _mock_synth
+    try:
+        with TestClient(main_mod.app) as client:
+            tok = client.get("/api/session").json()["session_token"]
+            with client.websocket_connect(f"/ws/call?token={tok}&session_id=bench-decouple-ws") as ws:
+                _ = ws.receive_json()  # guard_update
+                _ = ws.receive_json()  # initial greeting
+                ws.send_json({"type": "text", "text": "Connect me to a bank employee"})
+                evts: list[dict[str, Any]] = []
+                for _ in range(6):
+                    e = ws.receive_json()
+                    evts.append(e)
+                    if e.get("event") == "turn_complete":
+                        break
+                evt_names = [e.get("event") for e in evts]
+            with client.websocket_connect(f"/ws/call?token={tok}&session_id=bench-skiptts-ws") as ws2:
+                _ = ws2.receive_json()  # guard_update
+                _ = ws2.receive_json()  # initial greeting
+                ws2.send_json({"type": "text", "text": "Connect me to a bank employee", "skip_tts": True})
+                skip_evts: list[dict[str, Any]] = []
+                for _ in range(5):
+                    e = ws2.receive_json()
+                    skip_evts.append(e)
+                    if e.get("event") == "turn_complete":
+                        break
+                skip_names = [e.get("event") for e in skip_evts]
+        idx_tx = evt_names.index("transcript") if "transcript" in evt_names else -1
+        # Second transcript is assistant bubble (after user transcript echo)
+        asst_idx = next((i for i, e in enumerate(evts) if e.get("event") == "transcript" and e.get("role") == "assistant"), -1)
+        tts_idx = evt_names.index("tts_audio") if "tts_audio" in evt_names else -1
+        done_idx = evt_names.index("turn_complete") if "turn_complete" in evt_names else -1
+        checks["decoupled_text_before_tts_and_skip_tts"] = (
+            asst_idx >= 0 and tts_idx > asst_idx and done_idx > tts_idx
+            and evts[asst_idx].get("has_pending_tts") is True
+            and "tts_audio" not in skip_names
+            and "turn_complete" in skip_names
+            and _get_sarvam_async_client() is _get_sarvam_async_client()
+        )
+    finally:
+        main_mod._WARMED_GREETING_TTS = orig_warm
+        main_mod._synthesize_tts = orig_synth
+
+    # Deterministic Loan Rates Lookup & Zero-LLM Balance/FD Readback checks
+    hl_res = get_loan_rates("mujhe home loans ki rates btao")
+    hl_reply = format_loan_rates_reply("mujhe home loans ki rates btao", "hi-IN", "Hinglish")
+    pl_res = get_loan_rates("personal loan interest rate")
+    car_res = get_loan_rates("new car loan rate")
+    gl_res = get_loan_rates("gold loan rate")
+    checks["deterministic_loan_rates_lookup"] = (
+        is_loan_rate_query("mujhe home loans ki rates btao")
+        and not is_loan_rate_query("What is my loan EMI due date?")
+        and hl_res["matches"][0]["interest_rate"] == "Up to 22%"
+        and hl_res["matches"][0]["processing_fee"] == "Up to 2%"
+        and "Up to 22%" in hl_reply and "Up to 2%" in hl_reply
+        and "14%" not in hl_reply
+        and pl_res["matches"][0]["interest_rate"] == "Up to 30% p.a."
+        and "2000" in pl_res["matches"][0]["processing_fee"]
+        and car_res["matches"][0]["interest_rate"] == "Up to 17%"
+        and gl_res["matches"][0]["interest_rate"] == "Up to 24% p.a."
+    )
+
+    g_rb = SessionGuard(session_id="bench-bal-fd-rb")
+    g_rb.start_verification("Check my balance")
+    g_rb.record_mobile_match("9876543210", "CIF9999")
+    g_rb.authenticate_via_cif("CIF9999")
+    rb_en = format_balance_fd_readback(g_rb, "What is my balance and total FD now?", "en-IN", "English")
+    rb_hi = format_balance_fd_readback(g_rb, "mere account mein kitna balance hai", "hi-IN", "Hinglish")
+    checks["deterministic_balance_fd_readback"] = (
+        is_simple_balance_or_fd_query("What is my balance and total FD now?")
+        and is_simple_balance_or_fd_query("mere account mein kitna balance hai")
+        and is_simple_balance_or_fd_query("total FD kitni hai")
+        and not is_simple_balance_or_fd_query("Book 1 lakh FD for 6 months from 4521")
+        and not is_simple_balance_or_fd_query("What is the 1 year FD interest rate?")
+        and "148,500" in rb_en and "250,000" in rb_en
+        and "148,500" in rb_hi
+    )
+
+    # Fake-OTP-staging guardrail & deterministic freeze_account disambiguation (no CIF9999/card 9999 confusion)
+    g_frz = SessionGuard(session_id="bench-freeze-disambig")
+    g_frz.start_verification("freeze the account")
+    g_frz.record_mobile_match("9876543210", "CIF9999")
+    g_frz.authenticate_via_cif("CIF9999")
+    frz_ambig = resolve_account_freeze_turn(g_frz, "freeze the account", "en-IN", "English")
+    frz_ambig_reply = str(frz_ambig.get("reply") or "")
+    frz_9999 = resolve_account_freeze_turn(g_frz, "freeze account 9999", "en-IN", "English")
+    frz_9999_reply = str(frz_9999.get("reply") or "")
+    init_blank = g_frz.initiate_banking_action("freeze_account", {"account_no": ""})
+    init_cif = g_frz.initiate_banking_action("freeze_account", {"account_no": "CIF9999"})
+
+    # [SESSION SUMMARY] separates CIF_ID, ACTIVE_ACCOUNTS (last-4 only), and CARDS
+    frz_summary_msgs = _build_trimmed_groq_messages([{"role": "system", "content": SYSTEM_PROMPT}], g_frz, [])
+    summary_txt = frz_summary_msgs[1]["content"]
+    active_part = ""
+    if "ACTIVE_ACCOUNTS=" in summary_txt:
+        active_part = summary_txt.split("ACTIVE_ACCOUNTS=", 1)[1].split("|", 1)[0]
+
+    # Post-LLM fake OTP guardrail blocks hallucinated OTP claims when pending_tx_action is None
+    blocked_en, was_blocked_en = _block_fake_otp_reply(
+        "I have staged freezing account 9999 and sent a transaction OTP. Please share the OTP.",
+        g_frz,
+        "en-IN",
+        "English",
+    )
+    blocked_hi, was_blocked_hi = _block_fake_otp_reply(
+        "जी, मैंने खाता फ्रीज़ करने के लिए ट्रांज़ैक्शन OTP भेज दिया है। कृपया OTP बताइए।",
+        g_frz,
+        "hi-IN",
+        "Hindi",
+    )
+    # Login OTP prompt during ASK_OTP must NOT be blocked
+    g_login_otp = SessionGuard(session_id="bench-login-otp-allow")
+    g_login_otp.start_verification("check balance")
+    g_login_otp.record_mobile_match("9876543210", "CIF9999")
+    g_login_otp.send_otp("CIF9999", otp_code="123456")
+    _, login_otp_blocked = _block_fake_otp_reply(
+        "Please share the 6-digit OTP sent to your registered mobile number.",
+        g_login_otp,
+        "en-IN",
+        "English",
+    )
+    # Real uniquely named salary account freeze DOES stage pending_tx_action for 4512
+    frz_sal = resolve_account_freeze_turn(g_frz, "मेरा salary account freeze कर दो", "hi-IN", "Hindi")
+    _, real_otp_blocked = _block_fake_otp_reply(
+        "जी, मैंने freezing account 4512 के लिए ट्रांज़ैक्शन OTP भेज दिया है।",
+        g_frz,
+        "hi-IN",
+        "Hindi",
+    )
+    checks["fake_otp_guard_and_freeze_disambiguation"] = (
+        is_account_freeze_request("freeze the account")
+        and is_account_freeze_request("मेरा salary account freeze कर दो")
+        and not is_account_freeze_request("unblock my account 4599")
+        and not is_account_freeze_request("freeze my debit card 4455")
+        and frz_ambig.get("status") == "DISAMBIGUATION_NEEDED"
+        and "4521" in frz_ambig_reply and "4512" in frz_ambig_reply
+        and "9999" not in frz_ambig_reply
+        and "otp" not in frz_ambig_reply.lower()
+        and frz_9999.get("status") == "DISAMBIGUATION_NEEDED"
+        and "4521" in frz_9999_reply and "4512" in frz_9999_reply
+        and init_blank.get("status") == "DISAMBIGUATION_NEEDED"
+        and init_cif.get("status") == "DISAMBIGUATION_NEEDED"
+        and "CIF_ID=" in summary_txt and "ACTIVE_ACCOUNTS=" in summary_txt and "CARDS=" in summary_txt
+        and "9999" not in active_part and "4521" in active_part and "4512" in active_part
+        and was_blocked_en and "not staged any action" in blocked_en.lower()
+        and was_blocked_hi and "शुरू नहीं किया" in blocked_hi
+        and not login_otp_blocked
+        and frz_sal.get("status") == "PENDING_TRANSACTION_OTP"
+        and g_frz.pending_tx_action is not None
+        and str(g_frz.pending_tx_action["params"]["account_no"]).endswith("4512")
+        and not real_otp_blocked
     )
 
     return checks

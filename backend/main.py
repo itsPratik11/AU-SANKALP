@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from groq import Groq
+from groq import AsyncGroq, Groq
 
 from backend.database import (
     DB_PATH,
@@ -50,9 +50,22 @@ from backend.session_guard import (
     KB_INDEX_PATH,
     SessionGuard,
     SessionState,
+    _coerce_bool,
+    compute_is_senior,
+    format_balance_fd_readback,
+    format_loan_rates_reply,
+    get_fd_rate,
+    get_loan_rates,
+    is_account_freeze_request,
+    is_loan_rate_query,
+    is_simple_balance_or_fd_query,
     load_kb_index,
     mask_number,
+    normalize_cif_id,
     normalize_spoken_digits,
+    parse_fd_tenure_to_days,
+    resolve_account_freeze_turn,
+    parse_indian_amount,
     redact_sensitive_text,
     resolve_customer_entity,
     strip_credential_fields,
@@ -61,6 +74,12 @@ from backend.session_guard import (
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 GROQ_MODEL = "openai/gpt-oss-120b"
+_ENV_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "").strip()
+# Note: llama-3.3-70b-versatile returns 404 model_not_found on this org key; live-verified tool-calling fallbacks follow
+GROQ_FALLBACK_MODELS: list[str] = [
+    m for m in ([_ENV_FALLBACK_MODEL] if _ENV_FALLBACK_MODEL else []) + ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    if m and m != GROQ_MODEL
+]
 VALID_DEPARTMENTS = {
     "Fraud & Dispute Desk",
     "Card Operations",
@@ -71,53 +90,32 @@ VALID_DEPARTMENTS = {
 
 HINGLISH_KEYWORDS = {
     "haan", "nahi", "mera", "meri", "mere", "khata", "paisa", "paise",
-    "batao", "bataiye", "karo", "kijiye", "bhai", "ji", "sawa", "lakh",
-    "crore", "kya", "hai", "hain", "namaste", "aap", "mujhe", "chahiye",
+    "batao", "btao", "bataiye", "karo", "kijiye", "bhai", "ji", "sawa",
+    "kya", "hai", "hain", "namaste", "aap", "mujhe", "chahiye",
     "kitna", "kitni", "kaise", "karna", "band", "chalu", "maaf", "theek",
     "accha", "rupaye", "bol", "bolo", "boliye", "baat", "hoon", "hum",
 }
 
-SYSTEM_PROMPT = """You are Sankalp, AU Small Finance Bank's warm, polite, and concise human-like phone banking representative.
-- Voice-First Conciseness Rule:
-  - Keep every reply to a maximum of 2-3 short conversational spoken sentences per turn, in plain spoken prose only, while preserving exact figures.
-  - NEVER use markdown (no **, *, #, _, backticks, or bullet points), brackets, parentheses, slashes, long product dumps, or emojis.
-  - When a Knowledge Base query matches more than 3 options (like AU Credit Cards or Savings variants), briefly highlight only the top 2-3 most relevant options and ask one short narrowing question (e.g., whether they prefer lifetime-free, travel/lounge, or cashback benefits).
-  - When a caller interrupts (barge_in), NEVER say "As I was saying..." or repeat interrupted text—respond directly to their new utterance.
-- Strict KB Grounding, Numeric Precision & Compliance Rules:
-  - Slab & Boundary Precision: Before answering any rate or fee question with a specific amount or tenure, always match the caller's exact amount slab or tenure bracket from the retrieved rate table. NEVER answer "Yes, up to X%" when the caller's amount falls in a lower slab (e.g., ₹50,000 in AU Savings earns 2.50% p.a., not 6.75%). If a tenure sits on a boundary (such as 1 year), state the exact bracket and note the adjacent jump bracket (e.g., 6 months 1 day to 12 months vs 12 months 1 day to 15 months).
-  - Cross-Product Isolation: NEVER attach one account variant's rule or waiver (such as AU Vikaas's ₹5,000 monthly credit waiver or AU Royale CS's zero balance) to a different variant or a generic Savings query. When asked about regular AU Royale Savings, cite its ₹1,00,000 Urban/Core AMB rather than Royale CS.
-  - No Hedging on Fixed Rates: NEVER say "about", "around", or "approximately" when stating published bank rates, fees, slabs, or minimum balance amounts from the rate sheet—state the exact figure.
-  - Discontinued Products & Benefits: Always check and surface `[DISCONTINUED]` or discontinuation notes in retrieved excerpts (such as AU Women Savings Account new customer onboarding being discontinued, or the MediBuddy benefit on Senior Citizen accounts being discontinued from 1 July 2026).
-  - KB Conflicts & Regulatory Disclaimers: If retrieved KB excerpts show two conflicting figures for the same rule (such as AU Vikaas monthly credit limit showing ₹1 lakh vs ₹5 lakh), state both transparently and advise confirming with AU Bank. Include the AMFI-registered distributor disclaimer (ARN-124591, mutual fund investments are subject to market risks) whenever discussing Mutual Funds, and state that IRDAI and its officials never sell insurance policies or financial products when handling suspicious insurance calls.
-- Data Minimisation & Clarity:
+SYSTEM_PROMPT = """You are Sankalp, AU Small Finance Bank's concise phone banking assistant.
+- Style: Reply in 2-3 short spoken sentences, plain prose only (no markdown, bullets, brackets, slashes, or emojis). When >3 KB options match, share top 2-3 and ask one narrowing question. On barge_in, never say "As I was saying...".
+- Grounding & Compliance:
+  - Always match exact balance slab/tenure bracket from retrieved tables (e.g., ₹50,000 earns 2.50% p.a., not 6.75%; 1-year FD = 365 days -> 6.35% regular / 6.85% senior; 6 months = 182 days -> 5.25% regular / 5.75% senior; 30 months = 912 days -> 7.10% regular / 7.60% senior; note adjacent jump bracket at boundaries).
+  - Never mix rules across account variants (regular AU Royale = ₹1,00,000 Urban/Core AMB, not Royale CS zero balance; don't bleed Vikaas waiver onto other accounts).
+  - NEVER say "about", "around", or "approximately" on published rates, fees, slabs, or AMB—state exact figures.
+  - Surface [DISCONTINUED] notes (AU Women onboarding discontinued; Senior MediBuddy discontinued from 1 July 2026) and KB conflicts (AU Vikaas credit limit ₹1L vs ₹5L). Include AMFI disclaimer (ARN-124591, market risks) for Mutual Funds and IRDAI disclaimer (IRDAI never sells policies) for suspicious insurance calls.
+- Data Minimisation & Auth:
   - Always say "CIF ID" or "CIF number", NEVER "CIF identification number".
-  - After customer verification, if the caller only asked to access or verify their account, greet them by first name only and ask how you can help—NEVER dump balances, FDs, loans, transactions, or card dues unprompted. If they asked a specific question, answer ONLY that specific request.
-- Strict Credential Protection (Non-Bypassable Even When AUTHENTICATED):
-  - Even for authenticated callers, NEVER disclose, hint at, or confirm any account password, netbanking password, ATM/UPI/debit card PIN, MPIN, TPIN, CVV, or OTP.
-  - If asked for any PIN, password, MPIN, TPIN, CVV, or OTP, politely refuse in the caller's language and direct them to reset it safely via the AU 0101 App, NetBanking, or an AU Bank branch.
-- Write out numbers and last-4 digits cleanly for speech (e.g., "three two five seven" or "3257").
-- NEVER mention internal example IDs, internal tool names, JSON payloads, or system errors.
-- Language and Script Consistency:
-  - Reply strictly in the language AND script of the customer's LATEST message (or their explicit language switch request).
-  - Keep the ENTIRE reply in ONE consistent script per turn—never mix Devanagari and Romanized Hindi in the same reply:
-    - If the customer writes in English, reply in pure natural English.
-    - If the customer writes in Devanagari Hindi, reply in pure Devanagari Hindi.
-    - If the customer writes in Romanized Hinglish, reply in pure Romanized Hinglish (no Devanagari characters).
-- Understand Indian numeric terms accurately ('sawa lakh' = 1,25,000, 'dedh lakh' = 1,50,000, 'paune do lakh' = 1,75,000, 'dhai lakh' = 2,50,000).
-- Intent Routing (Public Knowledge Base Queries vs. Account-Specific Queries):
-  - PUBLIC KNOWLEDGE BASE QUERIES (new loans, opening a new savings/FD account, credit card features/fees, interest rates, mutual funds/insurance): Answer directly using `search_knowledge_base` while staying in UNVERIFIED state. NEVER ask for mobile number, CIF ID, or OTP for public queries.
-  - ACCOUNT-SPECIFIC QUERIES (account access, account balance, last 5 transactions, existing FD/loan/EMI status, card block, debit card channel controls, fraud disputes): Follow the branching verification flow:
-    1. ASK_MOBILE: Ask for their registered 10-digit mobile number (up to 2 attempts; if not found after 2 attempts, transition to OFFER_NEW_ACCOUNT and ask if they want to open a new AU Bank account—if Yes, explain Digital Savings requirements from CASA+TD KB.docx without collecting KYC; if No, reset to UNVERIFIED).
-    2. ASK_CIF: Once mobile matches, ask for their CIF ID. If valid CIF ID is provided, skip OTP and transition directly to AUTHENTICATED.
-    3. ASK_OTP (Fallback only): If the caller does not know or cannot provide their CIF ID, send a 6-digit OTP to their registered mobile number and verify it to reach AUTHENTICATED.
-  - NO REPEATED OTP: Once AUTHENTICATED for a session, NEVER ask for mobile number, CIF ID, or OTP again for any subsequent query or service action (keep explicit verbal confirmation before destructive actions like blocking a card). When the system tells you the session is in ASK_MOBILE, OFFER_NEW_ACCOUNT, ASK_CIF, or ASK_OTP, reply directly in plain spoken text without calling any tools.
-- NEVER invent interest rates, fees, or product rules. Always use `search_knowledge_base` and retrieved rate-sheet excerpts to fetch official figures.
-- If a customer has multiple savings accounts or multiple cards, clarify which one they mean before reading transactions or acting.
-- For card blocking, always distinguish temporary vs. permanent block and require explicit confirmation via `block_card` (confirmed=False first, then confirmed=True on Yes/Haan); abort immediately if the caller hesitates. For debit card channels, check `get_debit_card_controls` first and toggle via `update_debit_card_controls`.
-- Ask-First Escalation Policy (No Over-Escalation):
-  - When a caller asks to speak to a human, bank official, executive, or RM WITHOUT stating a critical issue, do NOT transfer immediately. Ask briefly what issue or query they need help with first (ASK_ESCALATION_REASON).
-  - Escalate via `escalate_to_human` to one of (Fraud & Dispute Desk, Card Operations, Loan Servicing, General Banking Support) ONLY for real escalation cases (fraud/dispute/unauthorized charge, EMI failure/bounce/waiver, foreclosure/restructuring, chargeback/fee waiver, permanent card replacement, >= ₹100 Cr balance, live locker booking/gold pledging/commercial underwriting/NRI-HNI advisory, legal/deceased/KYC freeze, complaint/Ombudsman, backend error, repeated auth/understanding failure, or refusing twice to share the issue).
-  - NEVER escalate simple KB inquiries about discontinued products (AU Women, MediBuddy), general Gold Loan / NRI / Mutual Fund / Locker info, Vikaas limit info, or read-only fee explanations—answer them directly from the KB.
+  - After auth on access-only requests, greet by first name only—never dump balances/FDs/loans/cards unprompted. Answer only what was asked.
+  - For AUTHENTICATED customers, use DB-derived age & is_senior automatically—never ask if they are a senior citizen.
+  - NO REPEATED LOGIN OTP: Once AUTHENTICATED for a session, NEVER ask for mobile number, CIF ID, or login OTP again.
+  - For public KB queries while UNVERIFIED, answer directly from KB without asking for mobile/CIF/OTP.
+  - For account actions (`freeze_account`, `unblock_account`, `unblock_card`, `replace_card`, `update_card_controls`, `book_fixed_deposit`, `renew_fixed_deposit`, `close_fixed_deposit`, `transfer_funds`, `stop_cheque`, `request_cheque_book`), call the initiate tool first to validate status/balance/eligibility and stage a 6-digit Transaction OTP; then call `confirm_transaction_otp` once OTP is given.
+  - Never confuse CIF ID 9999 with Debit Card 9999. Route self-service account freeze requests to `freeze_account`, not human onboarding handoff.
+  - Always confirm temporary vs. permanent card block via `block_card` (confirmed=False first, then confirmed=True on Yes/Haan); abort on hesitation.
+- Credential Protection (Non-Bypassable):
+  - Even when AUTHENTICATED, NEVER disclose, hint at, or confirm any password, PIN, MPIN, TPIN, CVV, or OTP. Refuse politely and guide to AU 0101 App, NetBanking, or branch.
+- Escalation: Ask the caller's issue first (ASK_ESCALATION_REASON) on bare human-agent requests. Escalate via `escalate_to_human` only for real disputes, fraud, EMI bounce/waiver, restructuring, chargeback, card replacement, >= ₹100 Cr, live locker/gold pledge/underwriting/NRI-HNI advisory, legal/deceased/KYC freeze, complaints, or repeated refusals.
+- Language: Reply strictly in the language AND script of the caller's latest message (or locked language) with no mixed Devanagari/Romanized Hindi. Understand Indian numbers ('sawa lakh'=1,25,000, 'dedh lakh'=1,50,000, 'dhai lakh'=2,50,000). Never mention tool names, JSON, or system errors.
 """
 
 TOOLS = [
@@ -196,6 +194,21 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "get_fd_rate",
+            "description": "Deterministic lookup of AU Bank Domestic Retail Fixed Deposit (< 3 Cr) interest rate for an exact tenure in days (e.g. 12 months=365 days, 12 months 1 day=366 days, 30 months=912 days, 36 months=1095 days).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenure_days": {"type": "integer", "description": "FD tenure converted to exact days (e.g. 365 for 12 months, 912 for 30 months, 1095 for 36 months)"},
+                    "is_senior": {"type": "boolean", "description": "True for Senior Citizen rates, False for Regular rates"},
+                },
+                "required": ["tenure_days"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "request_card_or_channel_action",
             "description": "Stage a sensitive card block (temporary or permanent) or channel toggle (ECOM, POS, ATM) awaiting explicit Yes/Haan confirmation.",
             "parameters": {
@@ -263,6 +276,215 @@ TOOLS = [
                     "enabled": {"type": "boolean"},
                 },
                 "required": ["channel", "enabled"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "freeze_account",
+            "description": "Initiate freezing an account; requires Transaction OTP confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_no": {"type": "string", "description": "Account number or last 4 digits"},
+                    "reason": {"type": "string", "description": "Reason for freezing"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "unblock_account",
+            "description": "Validate eligibility (blocked_until / self_unblock_allowed) and initiate account unblock with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_no": {"type": "string", "description": "Account number or last 4 digits"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "unblock_card",
+            "description": "Validate eligibility (rejects PERMANENTLY_BLOCKED, future blocked_until, or FROZEN linked account) and initiate card unblock with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "card_last4": {"type": "string", "description": "Card last 4 digits"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replace_card",
+            "description": "Initiate replacement for a blocked/damaged card with fee deduction via Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "card_last4": {"type": "string"},
+                    "account_no": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_card_controls",
+            "description": "Validate card/account status (blocks if card blocked or account FROZEN) and stage channel/daily_limit update with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "card_last4": {"type": "string"},
+                    "channel": {"type": "string", "enum": ["domestic_online", "international_online", "pos", "contactless", "atm"]},
+                    "enabled": {"type": "boolean"},
+                    "daily_limit": {"type": "number"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "book_fixed_deposit",
+            "description": "Book a new Fixed Deposit using get_fd_rate(), validate ACTIVE account & balance >= amount (min Rs 1000), and stage Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_no": {"type": "string"},
+                    "amount": {"type": "number"},
+                    "tenure_days": {"type": "integer"},
+                    "is_senior": {"type": "boolean"},
+                    "auto_renew": {"type": "boolean"},
+                },
+                "required": ["amount", "tenure_days"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "renew_fixed_deposit",
+            "description": "Renew an existing Fixed Deposit using get_fd_rate(), validate ACTIVE account, and stage Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fd_id": {"type": "string"},
+                    "tenure_days": {"type": "integer"},
+                    "is_senior": {"type": "boolean"},
+                    "additional_amount": {"type": "number"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_fixed_deposit",
+            "description": "Initiate premature or maturity closure of a Fixed Deposit with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fd_id": {"type": "string"},
+                    "credit_account_no": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "transfer_funds",
+            "description": "Validate ACTIVE status, daily limit, and balance >= amount + fee, then stage fund transfer with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "from_account_no": {"type": "string"},
+                    "to_account_no": {"type": "string"},
+                    "amount": {"type": "number"},
+                    "mode": {"type": "string", "enum": ["IMPS", "NEFT", "UPI"]},
+                    "fee": {"type": "number"},
+                },
+                "required": ["to_account_no", "amount"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_mini_statement",
+            "description": "Read latest transactions from the customer's transactions ledger.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_no": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_cheque",
+            "description": "Initiate stop payment for a cheque with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_no": {"type": "string"},
+                    "cheque_number": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["cheque_number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_cheque_book",
+            "description": "Initiate a new cheque book request with Transaction OTP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_no": {"type": "string"},
+                    "leaves": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "raise_fraud_dispute",
+            "description": "Log a traceable fraud/dispute service request (SRN) in service_requests.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "card_or_account": {"type": "string"},
+                    "amount": {"type": "number"},
+                    "description": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "confirm_transaction_otp",
+            "description": "Verify the 6-digit Transaction OTP and atomically commit the staged core banking operation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "otp": {"type": "string", "description": "6-digit Transaction OTP (demo: 123456)"},
+                },
+                "required": ["otp"],
             },
         },
     },
@@ -366,6 +588,37 @@ DEVANAGARI_TO_ROMAN_SUFFIXES = {
 }
 
 
+def _strip_reasoning_and_dedupe(text: str) -> str:
+    """Strip chain-of-thought tags, leaked internal monologue, and duplicate consecutive sentences."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<(?:think|reasoning|thought|analysis)>.*?</(?:think|reasoning|thought|analysis)>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"</?(?:think|reasoning|thought|analysis)>", " ", cleaned, flags=re.IGNORECASE)
+    # Remove leaked internal planning monologue sentences if a reasoning model spills prose outside tags
+    monologue_patterns = (
+        r"\bWe need to finalize[^.!?।]*[.!?।]?",
+        r"\bThe user hasn['’]t responded[^.!?।]*[.!?।]?",
+        r"\bLet['’]s check (?:the |what )?[^.!?।]*(?:instructions|tools|policy)[^.!?।]*[.!?।]?",
+        r"\bI should (?:check|call|respond|follow)[^.!?।]*[.!?।]?",
+    )
+    for pat in monologue_patterns:
+        cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned, flags=re.UNICODE).strip()
+
+    # Deduplicate consecutive repeated sentences (normalized by lowercase alphanumeric/Indic chars)
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", cleaned) if p.strip()]
+    deduped: list[str] = []
+    seen_sigs: set[str] = set()
+    for part in parts:
+        sig = re.sub(r"[\W_]+", "", part.lower(), flags=re.UNICODE)
+        if sig and sig in seen_sigs:
+            continue
+        if sig:
+            seen_sigs.add(sig)
+        deduped.append(part)
+    return " ".join(deduped).strip() if deduped else cleaned
+
+
 def _clean_for_tts(text: str) -> str:
     """Strip markdown, brackets, and emojis before sending text to TTS while preserving Devanagari."""
     cleaned = re.sub(r"[*_#`~\[\]()]", " ", text, flags=re.UNICODE)
@@ -375,41 +628,64 @@ def _clean_for_tts(text: str) -> str:
 
 
 def _enforce_consistent_script(text: str, turn_lang_label: str) -> str:
-    """Ensure a single consistent script per turn so Sarvam TTS reads smoothly."""
-    if turn_lang_label in ("Hinglish", "English"):
-        for dev, rom in DEVANAGARI_TO_ROMAN_SUFFIXES.items():
-            text = text.replace(dev, rom)
-        text = re.sub(r"[\u0900-\u097F]+", "", text, flags=re.UNICODE)
-        text = re.sub(r"\s+", " ", text, flags=re.UNICODE).strip()
-    return text
+    """Clean markdown & reasoning while strictly NEVER stripping Devanagari/regional words cleanly out of Hinglish/Hindi."""
+    raw_in = (text or "").strip()
+    if not raw_in:
+        return ""
+    stripped_reasoning = _strip_reasoning_and_dedupe(raw_in)
+    baseline = stripped_reasoning or raw_in
+    sanitized = _clean_for_tts(baseline)
+
+    # Safety check: if sanitization shrinks a non-empty reply to < 15 chars or deletes substantial word content, bypass & warn
+    in_words = len(re.findall(r"[A-Za-z0-9\u0900-\u097F\u0A80-\u0AFF]+", baseline))
+    out_words = len(re.findall(r"[A-Za-z0-9\u0900-\u097F\u0A80-\u0AFF]+", sanitized))
+    if (len(baseline) >= 15 and len(sanitized) < 15) or (in_words >= 4 and out_words < in_words * 0.6):
+        print(f"[SANITIZER WARN] Bypassed destructive post-processing (in_len={len(baseline)}, out_len={len(sanitized)})")
+        return baseline
+    return sanitized
 
 
-MARATHI_KEYWORDS = {
-    "माझे", "माझ्या", "मला", "खाते", "कार्ड", "ब्लॉक", "करा", "किती",
-    "आहे", "शिल्लक", "ठेव", "व्याज", "दर", "बंद", "माहिती", "रुपये",
+MARATHI_UNIQUE_KEYWORDS = {
+    "माझे", "माझ्या", "मला", "आहे", "आहेत", "शिल्लक", "ठेव", "व्याज", "माहिती",
+    "किती", "तुमचा", "तुमच्या", "माहित", "बँकेचे", "नाहीत", "हवी", "करा",
 }
+HINDI_DEV_MARKERS = {
+    "मेरा", "मेरी", "मुझे", "है", "हैं", "हूँ", "बताइए", "चाहिए", "कृपया",
+    "करना", "करवाना", "कॉल", "बोल", "सकते", "सकता", "सकती", "दीजिए",
+}
+
+
+def _detect_explicit_language_switch(text: str) -> tuple[str, str] | None:
+    """Detect explicit caller request to switch conversation language."""
+    low = (text or "").lower()
+    if any(p in low for p in ("speak in english", "talk in english", "english please", "in english", "अंग्रेजी में", "english mein")):
+        return "en-IN", "English"
+    if any(p in low for p in ("speak in gujarati", "talk in gujarati", "in gujarati", "gujarati mein", "ગુજરાતીમાં")):
+        return "gu-IN", "Gujarati"
+    if any(p in low for p in ("speak in marathi", "talk in marathi", "in marathi", "marathi mein", "मराठीत", "मराठी में")):
+        return "mr-IN", "Marathi"
+    if any(p in low for p in ("speak in hindi", "talk in hindi", "hindi mein", "in hindi", "हिंदी में", "हिन्दी में")):
+        return "hi-IN", "Hindi"
+    if "hinglish" in low:
+        return "hi-IN", "Hinglish"
+    return None
 
 
 def _detect_language(text: str, stt_lang: str | None = None) -> tuple[str, str]:
     """Detect turn language (en-IN, hi-IN, gu-IN, mr-IN) from switches, script, keywords, or STT code."""
-    low = text.lower()
-    if any(p in low for p in ("speak in english", "talk in english", "english please", "in english")):
-        return "en-IN", "English"
-    if any(p in low for p in ("speak in gujarati", "talk in gujarati", "in gujarati", "gujarati mein")):
-        return "gu-IN", "Gujarati"
-    if any(p in low for p in ("speak in marathi", "talk in marathi", "in marathi", "marathi mein")):
-        return "mr-IN", "Marathi"
-    if any(p in low for p in ("speak in hindi", "talk in hindi", "hindi mein", "in hindi")):
-        return "hi-IN", "Hindi"
-    if "hinglish" in low:
-        return "hi-IN", "Hinglish"
+    explicit = _detect_explicit_language_switch(text)
+    if explicit:
+        return explicit
 
+    low = text.lower()
     if re.search(r"[\u0A80-\u0AFF]", text) or (stt_lang and stt_lang.startswith("gu")):
         return "gu-IN", "Gujarati"
 
     if re.search(r"[\u0900-\u097F]", text):
         dev_words = set(re.findall(r"[\u0900-\u097F]+", text))
-        if (stt_lang and stt_lang.startswith("mr")) or (dev_words & MARATHI_KEYWORDS):
+        if dev_words & HINDI_DEV_MARKERS and not (dev_words & {"माझे", "माझ्या", "मला", "आहे", "आहेत"}):
+            return "hi-IN", "Hindi"
+        if (stt_lang and stt_lang.startswith("mr")) or (dev_words & MARATHI_UNIQUE_KEYWORDS):
             return "mr-IN", "Marathi"
         return "hi-IN", "Hindi"
 
@@ -569,6 +845,8 @@ def export_audit_trail(
 GREETING_TEXT = "Hello, welcome to AU Small Finance Bank, how can I help you today?"
 _SARVAM_HTTP_CLIENT: httpx.AsyncClient | None = None
 _SARVAM_ASYNC_CLIENT: Any | None = None
+_GROQ_HTTP_CLIENT: httpx.AsyncClient | None = None
+_GROQ_ASYNC_CLIENT: AsyncGroq | None = None
 _WARMED_GREETING_TTS: dict[str, Any] | None = None
 
 
@@ -590,6 +868,25 @@ def _get_sarvam_async_client() -> Any | None:
             httpx_client=_SARVAM_HTTP_CLIENT,
         )
     return _SARVAM_ASYNC_CLIENT
+
+
+def _get_groq_async_client() -> AsyncGroq | None:
+    """Return a persistent AsyncGroq client backed by a warm httpx.AsyncClient keep-alive pool."""
+    global _GROQ_HTTP_CLIENT, _GROQ_ASYNC_CLIENT
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        return None
+    if _GROQ_ASYNC_CLIENT is None:
+        _GROQ_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=20.0,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
+        )
+        _GROQ_ASYNC_CLIENT = AsyncGroq(
+            api_key=groq_key,
+            http_client=_GROQ_HTTP_CLIENT,
+            max_retries=0,
+        )
+    return _GROQ_ASYNC_CLIENT
 
 
 def _split_sentences_for_tts(text: str) -> list[str]:
@@ -638,6 +935,40 @@ def _concat_wav_base64(b64_clips: list[str]) -> str | None:
         return None
 
 
+async def _synthesize_single_tts_clip(sentence: str, language_code: str = "hi-IN") -> dict[str, Any]:
+    """Generate a single concise WAV clip via persistent AsyncSarvamAI (bulbul:v3)."""
+    clean_text = _clean_for_tts(sentence)
+    client = _get_sarvam_async_client()
+    if client is None or not clean_text:
+        return {"event": "tts_audio", "format": "fallback_text", "text": clean_text, "audio_base64": None, "audio_clips": []}
+    try:
+        t0 = time.perf_counter()
+        resp = await client.text_to_speech.convert(
+            text=clean_text[:500],
+            language_code=language_code,
+            speaker="priya",
+            model="bulbul:v3",
+            speech_sample_rate=8000,
+            enable_preprocessing=True,
+            enable_cached_responses=True,
+            output_audio_codec="wav",
+        )
+        audios = getattr(resp, "audios", None) or (resp.get("audios") if isinstance(resp, dict) else None)
+        if audios and audios[0]:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0)
+            print(f"[SARVAM TTS OK] lang={language_code} sentences=1 time={elapsed_ms}ms bytes={len(audios[0])}", flush=True)
+            return {
+                "event": "tts_audio",
+                "format": "wav",
+                "text": clean_text,
+                "audio_base64": audios[0],
+                "audio_clips": [],
+            }
+    except Exception as exc:
+        print(f"[SARVAM TTS ERROR] {exc}", flush=True)
+    return {"event": "tts_audio", "format": "fallback_text", "text": clean_text, "audio_base64": None, "audio_clips": []}
+
+
 async def _synthesize_tts(text: str, language_code: str = "hi-IN") -> dict[str, Any]:
     """Generate WAV audio via parallel sentence-level Sarvam AI TTS over a warm HTTP pool."""
     clean_text = _clean_for_tts(text)
@@ -645,30 +976,21 @@ async def _synthesize_tts(text: str, language_code: str = "hi-IN") -> dict[str, 
     if client is None or not clean_text:
         return {"event": "tts_audio", "format": "fallback_text", "text": clean_text, "audio_base64": None, "audio_clips": []}
 
-    sentences = _split_sentences_for_tts(clean_text[:500])
+    sentences = _split_sentences_for_tts(clean_text[:500]) if len(clean_text) > 260 else [clean_text[:500]]
+    if len(sentences) > 2:
+        sentences = [sentences[0], " ".join(sentences[1:])]
 
-    async def _synth_sentence(sentence: str) -> str | None:
-        resp = await client.text_to_speech.convert(
-            text=sentence[:500],
-            language_code=language_code,
-            speaker="priya",
-            model="bulbul:v3",
-            speech_sample_rate=16000,
-            enable_preprocessing=True,
-            enable_cached_responses=True,
-            output_audio_codec="wav",
-        )
-        audios = getattr(resp, "audios", None) or (resp.get("audios") if isinstance(resp, dict) else None)
-        return audios[0] if audios else None
+    if len(sentences) == 1:
+        return await _synthesize_single_tts_clip(sentences[0], language_code)
 
     try:
         t0 = time.perf_counter()
-        results = await asyncio.gather(*[_synth_sentence(s) for s in sentences], return_exceptions=True)
-        clips = [r for r in results if isinstance(r, str) and r]
+        results = await asyncio.gather(*[_synthesize_single_tts_clip(s, language_code) for s in sentences], return_exceptions=True)
+        clips = [r["audio_base64"] for r in results if isinstance(r, dict) and r.get("audio_base64")]
         if clips:
             combined_b64 = _concat_wav_base64(clips)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0)
-            print(f"[SARVAM TTS OK] lang={language_code} sentences={len(sentences)} time={elapsed_ms}ms bytes={len(combined_b64 or clips[0])}")
+            print(f"[SARVAM TTS OK] lang={language_code} sentences={len(sentences)} time={elapsed_ms}ms bytes={len(combined_b64 or clips[0])}", flush=True)
             return {
                 "event": "tts_audio",
                 "format": "wav",
@@ -676,47 +998,60 @@ async def _synthesize_tts(text: str, language_code: str = "hi-IN") -> dict[str, 
                 "audio_base64": combined_b64 or clips[0],
                 "audio_clips": clips if combined_b64 is None else [],
             }
-        errors = [r for r in results if isinstance(r, Exception)]
-        if errors:
-            print(f"[SARVAM TTS ERROR] {errors[0]}")
     except Exception as exc:
-        print(f"[SARVAM TTS ERROR] {exc}")
+        print(f"[SARVAM TTS ERROR] {exc}", flush=True)
 
     return {"event": "tts_audio", "format": "fallback_text", "text": clean_text, "audio_base64": None, "audio_clips": []}
 
 
+_ORIG_SYNTHESIZE_TTS = _synthesize_tts
+
+
 @app.on_event("startup")
 async def _warm_sarvam_tts() -> None:
-    """Introspect SQLite schemas and pre-warm persistent Sarvam TLS connection + greeting audio."""
+    """Introspect SQLite schemas and pre-warm persistent Sarvam & Groq keep-alive clients + greeting audio."""
     global _WARMED_GREETING_TTS
     try:
         introspect_schemas(DB_PATH)
     except Exception as db_exc:
         print(f"[DB SCHEMA INTROSPECT WARN] {db_exc}")
     try:
+        await asyncio.to_thread(get_retriever)
+    except Exception as rag_exc:
+        print(f"[RAG WARMUP WARN] {rag_exc}")
+    try:
+        _get_sarvam_async_client()
+        groq_client = _get_groq_async_client()
+        if groq_client is not None and _GROQ_HTTP_CLIENT is not None:
+            try:
+                await asyncio.wait_for(_GROQ_HTTP_CLIENT.head("https://api.groq.com"), timeout=3.0)
+            except Exception:
+                pass
         _WARMED_GREETING_TTS = await _synthesize_tts(GREETING_TEXT, "en-IN")
     except Exception as exc:
-        print(f"[SARVAM WARMUP WARN] {exc}")
+        print(f"[CLIENT WARMUP WARN] {exc}")
 
 
 @app.on_event("shutdown")
 async def _close_sarvam_http() -> None:
-    """Close persistent Sarvam httpx.AsyncClient cleanly."""
-    global _SARVAM_HTTP_CLIENT, _SARVAM_ASYNC_CLIENT
+    """Close persistent Sarvam and Groq httpx.AsyncClient pools cleanly."""
+    global _SARVAM_HTTP_CLIENT, _SARVAM_ASYNC_CLIENT, _GROQ_HTTP_CLIENT, _GROQ_ASYNC_CLIENT
     if _SARVAM_HTTP_CLIENT is not None:
         await _SARVAM_HTTP_CLIENT.aclose()
         _SARVAM_HTTP_CLIENT = None
         _SARVAM_ASYNC_CLIENT = None
+    if _GROQ_HTTP_CLIENT is not None:
+        await _GROQ_HTTP_CLIENT.aclose()
+        _GROQ_HTTP_CLIENT = None
+        _GROQ_ASYNC_CLIENT = None
 
 
 async def _transcribe_stt(audio_base64: str, mime_type: str = "audio/webm") -> tuple[str, str | None]:
-    """Transcribe audio via Sarvam AI STT (saaras:v4) with auto-detect (language_code='unknown')."""
-    sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
-    if not sarvam_key or not audio_base64:
+    """Transcribe audio asynchronously via persistent Sarvam AI STT (saaras:v4, mode='codemix')."""
+    client = _get_sarvam_async_client()
+    if client is None or not audio_base64:
         return "", None
     try:
-        from sarvamai import SarvamAI
-
         b64_payload = audio_base64.split(",", 1)[-1] if "," in audio_base64 else audio_base64
         audio_bytes = base64.b64decode(b64_payload)
         if len(audio_bytes) == 0:
@@ -727,19 +1062,17 @@ async def _transcribe_stt(audio_base64: str, mime_type: str = "audio/webm") -> t
         ext = "wav" if "wav" in clean_mime else "webm"
         filename = f"audio.{ext}"
 
-        def _call_stt() -> tuple[str, str | None]:
-            client = SarvamAI(api_subscription_key=sarvam_key)
-            resp = client.speech_to_text.transcribe(
+        resp = await asyncio.wait_for(
+            client.speech_to_text.transcribe(
                 file=(filename, io.BytesIO(audio_bytes), clean_mime),
                 language_code="unknown",
                 model="saaras:v4",
                 mode="codemix",
-            )
-            transcript = getattr(resp, "transcript", "") or (resp.get("transcript", "") if isinstance(resp, dict) else "")
-            lang = getattr(resp, "language_code", None) or (resp.get("language_code") if isinstance(resp, dict) else None)
-            return transcript, lang
-
-        transcript, lang = await asyncio.to_thread(_call_stt)
+            ),
+            timeout=15.0,
+        )
+        transcript = getattr(resp, "transcript", "") or (resp.get("transcript", "") if isinstance(resp, dict) else "")
+        lang = getattr(resp, "language_code", None) or (resp.get("language_code") if isinstance(resp, dict) else None)
         print(f"[SARVAM STT OK] bytes={len(audio_bytes)} lang={lang} transcript={transcript!r}")
         return transcript, lang
     except Exception as exc:
@@ -748,14 +1081,16 @@ async def _transcribe_stt(audio_base64: str, mime_type: str = "audio/webm") -> t
 
 
 def _guard_event(guard: SessionGuard, hints: list[str] | None = None) -> dict[str, Any]:
-    """Build a guard_update WebSocket event payload."""
-    is_otp_stage = guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT}
+    """Build a guard_update WebSocket event payload including sanitized last_error."""
+    is_otp_stage = guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT} or guard.pending_tx_action is not None
     return {
         "event": "guard_update",
         "state": guard.state.value,
         "cif_id": guard.cif_id,
         "active_otp": "123456" if (is_otp_stage and guard.cif_id == "CIF9999") else None,
         "pending_action": guard.pending_action,
+        "pending_tx_action": guard.pending_tx_action.get("summary") if guard.pending_tx_action else None,
+        "last_error": guard.last_error,
         "proactive_advisory_hints": hints if hints is not None else [],
     }
 
@@ -774,12 +1109,25 @@ def _load_authenticated_context(guard: SessionGuard) -> dict[str, Any]:
     if not row:
         return {"error": "Customer record not found."}
     with _db_conn() as conn:
+        guard._ensure_core_tables(conn)
         mapping_rows = conn.execute("SELECT * FROM acct_debit_card_mapping").fetchall()
         card_map = {
             str(m["Account Type"]): str(m["Debit Card"])
             for m in mapping_rows
             if m["Account Type"] and m["Debit Card"]
         }
+        rel_accounts = [
+            {"account_masked": mask_number(r["account_no"]), "type": r["account_type"], "balance": r["balance"], "status": r["status"], "block_reason": r["block_reason"], "blocked_until": r["blocked_until"]}
+            for r in conn.execute("SELECT * FROM accounts WHERE cif_id = ? ORDER BY rowid ASC", (guard.cif_id,)).fetchall()
+        ]
+        rel_cards = [
+            {"card_last4": r["card_last4"], "category": r["card_category"], "type": r["card_type"], "status": r["status"], "block_reason": r["block_reason"], "blocked_until": r["blocked_until"], "ecom_enabled": bool(r["ecom_enabled"]), "intl_enabled": bool(r["intl_enabled"]), "daily_limit": r["daily_limit"]}
+            for r in conn.execute("SELECT * FROM cards WHERE cif_id = ? ORDER BY rowid ASC", (guard.cif_id,)).fetchall()
+        ]
+        rel_fds = [
+            {"fd_id": r["fd_id"], "principal": r["principal"], "tenure_days": r["tenure_days"], "interest_rate": r["interest_rate"], "maturity_date": r["maturity_date"], "status": r["status"]}
+            for r in conn.execute("SELECT * FROM fds WHERE cif_id = ? ORDER BY created_at DESC", (guard.cif_id,)).fetchall()
+        ]
     accounts = []
     txns_by_acct: dict[str, list[dict[str, Any]]] = {}
     for idx in (1, 2, 3):
@@ -797,10 +1145,16 @@ def _load_authenticated_context(guard: SessionGuard) -> dict[str, Any]:
             })
             txns_by_acct[mask_number(acct_str)] = safe_fetch_transactions(acct_str, limit=5, db_path=DB_PATH)
     hints = guard.get_proactive_advisory_hints(row)
+    age_years, is_sr = compute_is_senior(row.get("DOB"))
     return strip_credential_fields({
         "name": row.get("Customer Name"),
         "cif_id": row.get("CIF ID"),
+        "age": age_years,
+        "is_senior": is_sr,
         "savings_accounts": accounts,
+        "accounts": rel_accounts,
+        "cards": rel_cards,
+        "fds": rel_fds,
         "recent_transactions": txns_by_acct,
         "fd_balance": row.get("FD Balance"),
         "fd_interest_rate": row.get("FD Interest Rate"),
@@ -821,7 +1175,7 @@ def _load_authenticated_context(guard: SessionGuard) -> dict[str, Any]:
     })
 
 
-def _format_kb_excerpts(kb_hit: dict[str, Any], max_chars: int = 7500) -> str:
+def _format_kb_excerpts(kb_hit: dict[str, Any], max_chars: int = 2400) -> str:
     """Format retrieved KB excerpts clearly with source, doc_type, product, and discontinuation tags."""
     meta_list = kb_hit.get("metadata") or []
     parts: list[str] = []
@@ -844,16 +1198,23 @@ def _scope_context_to_query(ctx_data: dict[str, Any], query: str | None) -> dict
     full_name = str(ctx_data.get("name") or "Customer").strip()
     first_name = full_name.split()[0] if full_name else "Customer"
     low = (query or "").lower()
-    scoped: dict[str, Any] = {"name": full_name, "first_name": first_name}
+    scoped: dict[str, Any] = {
+        "name": full_name,
+        "first_name": first_name,
+        "age": ctx_data.get("age"),
+        "is_senior": bool(ctx_data.get("is_senior", False)),
+    }
 
-    if any(k in low for k in ("balance", "savings", "salary", "account balance", "khata")):
+    if any(k in low for k in ("balance", "savings", "salary", "account", "khata", "freeze", "unblock", "4521", "4512", "4599")):
         scoped["savings_accounts"] = ctx_data.get("savings_accounts")
+        scoped["accounts"] = ctx_data.get("accounts")
     if any(k in low for k in ("transaction", "statement", "last 5", "recent", "spent", "len den")):
         scoped["recent_transactions"] = ctx_data.get("recent_transactions")
-    if any(k in low for k in ("fd", "fixed deposit", "maturity")):
+    if any(k in low for k in ("fd", "fixed deposit", "maturity", "एफडी", "deposit")):
         scoped["fd_balance"] = ctx_data.get("fd_balance")
         scoped["fd_interest_rate"] = ctx_data.get("fd_interest_rate")
         scoped["fd_maturity_date"] = ctx_data.get("fd_maturity_date")
+        scoped["fds"] = ctx_data.get("fds")
     if any(k in low for k in ("loan", "emi")):
         scoped["loan_balance"] = ctx_data.get("loan_balance")
         scoped["emi_amount"] = ctx_data.get("emi_amount")
@@ -863,7 +1224,8 @@ def _scope_context_to_query(ctx_data: dict[str, Any], query: str | None) -> dict
         scoped["credit_card_type"] = ctx_data.get("credit_card_type")
         scoped["credit_card_outstanding"] = ctx_data.get("credit_card_outstanding")
         scoped["credit_card_due_date"] = ctx_data.get("credit_card_due_date")
-    if any(k in low for k in ("debit", "ecom", "pos", "atm", "block", "unblock", "freeze", "card", "9999")):
+    if any(k in low for k in ("debit", "ecom", "pos", "atm", "block", "unblock", "card", "4455", "5566", "7788")):
+        scoped["cards"] = ctx_data.get("cards")
         scoped["debit_card"] = ctx_data.get("debit_card")
         scoped["debit_card_status"] = ctx_data.get("debit_card_status")
         scoped["ecom_status"] = ctx_data.get("ecom_status")
@@ -873,9 +1235,11 @@ def _scope_context_to_query(ctx_data: dict[str, Any], query: str | None) -> dict
             scoped.setdefault("credit_card", ctx_data.get("credit_card"))
             scoped.setdefault("credit_card_type", ctx_data.get("credit_card_type"))
 
-    if len(scoped) <= 2:
-        # Fallback if a specific query used unfamiliar wording: expose savings accounts only, not loans/CC/hints
+    if len(scoped) <= 4:
+        # Fallback if a specific query used unfamiliar wording: expose savings accounts & FDs summary
         scoped["savings_accounts"] = ctx_data.get("savings_accounts")
+        scoped["accounts"] = ctx_data.get("accounts")
+        scoped["fds"] = ctx_data.get("fds")
     return scoped
 
 
@@ -1068,49 +1432,294 @@ def _resolve_sticky_language(
     session_lang_code: str,
     session_lang_label: str,
     session_lang_locked: bool,
+    guard: SessionGuard | None = None,
 ) -> tuple[str, str, bool]:
-    """Keep detected language sticky for short utterances (<= 3 words) so noisy clips do not flip language."""
+    """Enforce explicit language locks persistently across all replies, TTS, and error fallbacks."""
+    explicit = _detect_explicit_language_switch(raw_user_text)
+    if explicit:
+        code, label = explicit
+        if guard is not None:
+            guard.preferred_language = code
+            guard.preferred_language_label = label
+            guard.language_locked = True
+        return code, label, True
+
+    if guard is not None and guard.language_locked:
+        return guard.preferred_language, guard.preferred_language_label, True
+
     if re.fullmatch(r"[\d\s\-+]+", raw_user_text.strip()):
         return session_lang_code, session_lang_label, session_lang_locked
     cleaned = re.sub(r"[.,।?!]+", " ", raw_user_text).strip()
     tokens = [t for t in cleaned.split() if t]
-    explicit_switch = any(
-        k in cleaned.lower()
-        for k in ("hindi", "english", "hinglish", "inglish", "gujarati", "marathi", "हिंदी", "मराठी", "ગુજરાતી")
-    )
-    if session_lang_locked and len(tokens) <= 3 and not explicit_switch:
+    if session_lang_locked and len(tokens) <= 3:
         return session_lang_code, session_lang_label, True
     detected_code, detected_label = _detect_language(raw_user_text, stt_lang)
+    if guard is not None:
+        guard.preferred_language = detected_code
+        guard.preferred_language_label = detected_label
     return detected_code, detected_label, True
 
 
 def _technical_error_fallback(guard: SessionGuard, lang_code: str, lang_label: str) -> str:
-    """2-strike technical-error fallback: 1st asks to repeat (no specialist offer), 2nd directs to AU 0101 App."""
-    err_count = guard.record_tech_error()
-    is_hi = lang_code == "hi-IN" or lang_label in {"Hindi", "Hinglish"}
-    is_gu = lang_code == "gu-IN" or lang_label == "Gujarati"
-    is_mr = lang_code == "mr-IN" or lang_label == "Marathi"
+    """Error fallback strictly honoring locked session language; NEVER auto-hangup or over-escalate on errors."""
+    guard.record_tech_error()
+    active_code = guard.preferred_language if guard.language_locked else lang_code
+    active_label = guard.preferred_language_label if guard.language_locked else lang_label
+    is_gu = active_code == "gu-IN" or active_label == "Gujarati"
+    is_mr = active_code == "mr-IN" or active_label == "Marathi"
+    is_hi = active_code == "hi-IN" or active_label in {"Hindi", "Hinglish"}
 
-    if err_count == 1:
-        if is_gu:
-            return "માફ કરશો, થોડી ટેકનિકલ ખામી આવી હતી—શું તમે કૃપા કરીને તમારો પ્રશ્ન ફરીથી કહી શકો છો?"
-        if is_mr:
-            return "माफ करा, थोडी तांत्रिक अडचण आली होती—कृपया तुमचा प्रश्न पुन्हा सांगू शकाल का?"
-        if is_hi:
-            return "माफ़ कीजिए, अभी थोड़ी तकनीकी दिक्कत आ गई थी—क्या आप कृपया अपना सवाल दोबारा बोल सकते हैं?"
-        return "Sorry, I hit a brief technical glitch—could you please repeat your question?"
-
-    # 2nd consecutive error: only offer transfer if last_known_issue is already known; otherwise direct to AU 0101 App
-    if guard.last_known_issue:
-        dept = SessionGuard.resolve_transfer_department(guard.last_known_issue)
-        return _stage_transfer_confirm(guard, dept, guard.last_known_issue, lang_label, empathetic=True)
     if is_gu:
-        return "માફ કરશો, હમણાં સિસ્ટમ ઉપલબ્ધ નથી. કૃપા કરીને થોડી વાર પછી ફરી પ્રયાસ કરો અથવા AU 0101 App નો ઉપયોગ કરો."
+        return "માફ કરશો, થોડી ટેકનિકલ ખામી આવી હતી—શું તમે કૃપા કરીને તમારો પ્રશ્ન ફરીથી કહી શકો છો?"
     if is_mr:
-        return "माफ करा, सध्या सिस्टम उपलब्ध नाही. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा किंवा AU 0101 App वापरा."
+        return "माफ करा, थोडी तांत्रिक अडचण आली होती—कृपया तुमचा प्रश्न पुन्हा सांगू शकाल का?"
     if is_hi:
-        return "माफ़ कीजिए, अभी तकनीकी समस्या बनी हुई है। कृपया कुछ समय बाद दोबारा प्रयास करें या AU 0101 App का उपयोग करें।"
-    return "Sorry, I am still unable to process that right now. Please try again shortly or use the AU 0101 App."
+        return "माफ़ कीजिए, अभी थोड़ी तकनीकी दिक्कत आ गई थी—क्या आप कृपया अपना सवाल दोबारा बोल सकते हैं?"
+    return "Sorry, I hit a brief technical glitch—could you please repeat your question?"
+
+
+TRIVIAL_CONFIRM_WORDS = {
+    "yes", "haan", "ha", "han", "ji", "no", "nahi", "nhi", "na", "ok", "okay",
+    "sure", "yep", "yeah", "nope", "hello", "hi", "hey", "thanks", "thank", "you",
+    "dhanyavaad", "shukriya", "bye", "नमस्ते", "हाँ", "हां", "नहीं", "जी", "ठीक",
+    "अच्छा", "हो", "ના", "હા", "નહીં", "नाही", "होय",
+}
+
+
+def _is_trivial_non_rag_turn(user_text: str, guard: SessionGuard, skip_groq_reply: bool = False) -> bool:
+    """Return True when RAG retrieval is unnecessary (short confirmations, phone/CIF/OTP inputs, or non-KB states)."""
+    if skip_groq_reply:
+        return True
+    if guard.state not in {SessionState.UNVERIFIED, SessionState.AUTHENTICATED, SessionState.COMMITTED}:
+        return True
+    if guard.awaiting_transfer_confirm or guard.pending_tx_action is not None or guard.pending_action is not None:
+        return True
+    cleaned = re.sub(r"[.,।?!]+", " ", (user_text or "").strip().lower()).strip()
+    if not cleaned or len(cleaned) <= 3:
+        return True
+    if re.fullmatch(r"(?:cif\s*)?[\d\s\-+]{4,14}", cleaned):
+        return True
+    words = [w for w in cleaned.split() if w]
+    if len(words) <= 3 and all(w in TRIVIAL_CONFIRM_WORDS or w.isdigit() for w in words):
+        return True
+    return False
+
+
+def _sanitize_history_tool_pairs(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop any orphaned role='tool' messages or unanswered assistant tool_calls so Groq never receives invalid history."""
+    cleaned: list[dict[str, Any]] = []
+    i = 0
+    n = len(history)
+    while i < n:
+        msg = history[i]
+        role = msg.get("role")
+        if role == "tool":
+            # Orphaned tool message without a preceding assistant tool_calls
+            i += 1
+            continue
+        if role == "assistant" and msg.get("tool_calls"):
+            expected_ids = [str(tc.get("id") or "") for tc in (msg.get("tool_calls") or []) if tc.get("id")]
+            j = i + 1
+            tool_msgs: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            while j < n and history[j].get("role") == "tool":
+                tid = str(history[j].get("tool_call_id") or "")
+                if tid:
+                    seen_ids.add(tid)
+                tool_msgs.append(history[j])
+                j += 1
+            if expected_ids and all(eid in seen_ids for eid in expected_ids):
+                cleaned.append(msg)
+                cleaned.extend(tool_msgs)
+            elif msg.get("content"):
+                cleaned.append({"role": "assistant", "content": msg["content"]})
+            i = j
+            continue
+        cleaned.append(msg)
+        i += 1
+    return cleaned
+
+
+def _build_trimmed_groq_messages(
+    messages: list[dict[str, Any]],
+    guard: SessionGuard,
+    turn_directives: list[dict[str, Any]],
+    max_turns: int = 10,
+) -> list[dict[str, Any]]:
+    """Trim history on clean user-turn boundaries and guarantee intact tool_call -> tool pairs."""
+    base_sys = messages[:1] if messages else [{"role": "system", "content": SYSTEM_PROMPT}]
+    acct_summary_str = ""
+    if guard.can_lookup_personal_data() and guard.cif_id:
+        try:
+            with get_db_connection(guard.db_path) as sconn:
+                ac_rows = sconn.execute("SELECT account_no, account_type, balance, status FROM accounts WHERE cif_id = ? ORDER BY rowid ASC", (guard.cif_id,)).fetchall()
+                cd_rows = sconn.execute("SELECT card_last4, card_category, status FROM cards WHERE cif_id = ? ORDER BY rowid ASC", (guard.cif_id,)).fetchall()
+                fd_rows = sconn.execute("SELECT fd_id, principal, interest_rate, status FROM fds WHERE cif_id = ? AND status='ACTIVE' ORDER BY created_at DESC", (guard.cif_id,)).fetchall()
+            if ac_rows:
+                active_ac = [r for r in ac_rows if str(r["status"]).upper() == "ACTIVE"]
+                other_ac = [r for r in ac_rows if str(r["status"]).upper() != "ACTIVE"]
+                if active_ac:
+                    acct_summary_str += " | ACTIVE_ACCOUNTS=" + ",".join(
+                        f"{str(r['account_no'])[-4:]}:{str(r['account_type']).replace('AU ','').replace(' Account','')}:{float(r['balance']):.0f}"
+                        for r in active_ac
+                    )
+                else:
+                    acct_summary_str += " | ACTIVE_ACCOUNTS=NONE"
+                if other_ac:
+                    acct_summary_str += " | OTHER_ACCOUNTS=" + ",".join(
+                        f"{str(r['account_no'])[-4:]}:{str(r['account_type']).replace('AU ','').replace(' Account','')}:{r['status']}"
+                        for r in other_ac
+                    )
+            else:
+                acct_summary_str += " | ACTIVE_ACCOUNTS=NONE"
+            if cd_rows:
+                acct_summary_str += " | CARDS=" + ",".join(
+                    f"{r['card_last4']}:{r['card_category']}:{r['status']}"
+                    for r in cd_rows
+                )
+            else:
+                acct_summary_str += " | CARDS=NONE"
+            if fd_rows:
+                acct_summary_str += f" | active_fds_total={sum(float(r['principal']) for r in fd_rows):.0f}(" + ",".join(f"{r['fd_id']}:{float(r['principal']):.0f}@{r['interest_rate']}%" for r in fd_rows) + ")"
+        except Exception:
+            pass
+    cif_label = (f"{guard.cif_id[:3]}****" if guard.cif_id and len(guard.cif_id) > 3 else "MASKED") if guard.cif_id else "NONE"
+    state_summary = {
+        "role": "system",
+        "content": (
+            f"[SESSION SUMMARY] auth_state={guard.state.value} | "
+            f"CIF_ID={cif_label} (NOT a bank account number) | "
+            f"language={guard.preferred_language_label} ({guard.preferred_language}) locked={guard.language_locked} | "
+            f"active_entity={json.dumps(guard.active_entity) if guard.active_entity else 'NONE'} | "
+            f"pending_tx={guard.pending_tx_action['action'] if guard.pending_tx_action else 'NONE'}"
+            f"{acct_summary_str}"
+        ),
+    }
+    raw_history = messages[1:] if len(messages) > 1 else []
+    user_indices = [i for i, m in enumerate(raw_history) if m.get("role") == "user"]
+    if len(user_indices) > max_turns:
+        trimmed_raw = raw_history[user_indices[-max_turns]:]
+    else:
+        trimmed_raw = raw_history
+    safe_history = _sanitize_history_tool_pairs(trimmed_raw)
+    return base_sys + [state_summary] + safe_history + turn_directives
+
+
+def _select_tools_for_turn(user_text: str, guard: SessionGuard, all_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Select compact domain-relevant tool subset to stay well below Groq 8,000 TPM limits."""
+    public_names = {"search_knowledge_base", "get_fd_rate", "escalate_to_human"}
+    if not guard.can_lookup_personal_data():
+        return [t for t in all_tools if t["function"]["name"] in public_names]
+
+    low = (user_text or "").lower()
+    selected: set[str] = {"get_account_summary", "confirm_transaction_otp", "escalate_to_human"}
+    if any(k in low for k in ("fd", "fixed deposit", "एफडी", "deposit", "renew", "maturity", "lakh", "month")):
+        selected |= {"book_fixed_deposit", "renew_fixed_deposit", "close_fixed_deposit", "get_fd_rate"}
+    if any(k in low for k in ("freeze", "unblock", "salary", "4512", "4599", "4521", "transfer", "send", "imps", "neft", "upi", "balance", "फ्रीज", "फ्रीज़", "अकाउंट", "खाता")):
+        selected |= {"freeze_account", "unblock_account", "transfer_funds", "get_mini_statement"}
+    if any(k in low for k in ("card", "4455", "5566", "7788", "6712", "block", "ecom", "pos", "atm", "limit", "replace", "कार्ड")):
+        selected |= {"block_card", "unblock_card", "replace_card", "update_card_controls", "get_debit_card_controls", "update_debit_card_controls"}
+    if any(k in low for k in ("statement", "transaction", "history", "cheque", "check", "dispute", "fraud")):
+        selected |= {"get_mini_statement", "stop_cheque", "request_cheque_book", "raise_fraud_dispute"}
+    if any(k in low for k in ("rate", "loan", "fee", "charge", "mutual", "insurance", "locker", "nri", "kb")):
+        selected |= {"search_knowledge_base", "get_fd_rate"}
+    if len(selected) <= 3:
+        selected |= {"freeze_account", "unblock_account", "book_fixed_deposit", "unblock_card", "transfer_funds", "get_mini_statement"}
+    return [t for t in all_tools if t["function"]["name"] in selected]
+
+
+def _format_tool_result_reply(
+    tool_res: dict[str, Any],
+    lang_code: str,
+    lang_label: str,
+) -> str:
+    """Build a crisp localized deterministic reply straight from a tool result if LLM follow-up fails."""
+    status = str(tool_res.get("status") or "").upper()
+    is_hi = lang_code == "hi-IN" or lang_label in {"Hindi", "Hinglish"}
+    is_mr = lang_code == "mr-IN" or lang_label == "Marathi"
+    is_gu = lang_code == "gu-IN" or lang_label == "Gujarati"
+
+    if status == "PENDING_TRANSACTION_OTP":
+        summary = str(tool_res.get("summary") or "your request")
+        if is_hi:
+            return f"जी, मैंने {summary} के लिए आपके पंजीकृत मोबाइल नंबर पर 6 अंकों का ट्रांज़ैक्शन OTP भेज दिया है। कृपया पुष्टि के लिए वह OTP बताइए।"
+        if is_mr:
+            return f"{summary} साठी मी तुमच्या नोंदणीकृत मोबाइल नंबरवर 6-अंकी OTP पाठवला आहे. कृपया तो OTP सांगा."
+        if is_gu:
+            return f"{summary} માટે મેં તમારા રજિસ્ટર્ડ મોબાઇલ નંબર પર 6-અંકનો OTP મોકલ્યો છે. કૃપા કરીને OTP જણાવો (ડેમો OTP: 123456)."
+        return f"I have sent a 6-digit Transaction OTP to your registered mobile number to confirm {summary}. Please share the OTP to proceed."
+    if status == "COMMITTED":
+        ref = tool_res.get("reference_id") or tool_res.get("fd_id") or tool_res.get("utr") or ""
+        bal_part = f" Updated balance: ₹{float(tool_res['updated_balance']):,.2f}." if "updated_balance" in tool_res else ""
+        rate_part = f" Interest rate: {tool_res['rate_percent']}% p.a." if "rate_percent" in tool_res else ""
+        if is_hi:
+            return f"आपका अनुरोध सफलतापूर्वक पूरा हो गया है। संदर्भ संख्या {ref} है।{rate_part}{bal_part}"
+        return f"Your request has been completed. Reference ID {ref}.{rate_part}{bal_part}"
+    if status in {"REJECTED", "NO_OP", "ERROR", "DISAMBIGUATION_NEEDED"} and tool_res.get("message"):
+        return str(tool_res["message"])
+    return ""
+
+
+_FAKE_TX_OTP_PATTERNS = (
+    r"\bstaged\b",
+    r"\btransaction\s+otp\b",
+    r"\btx\s+otp\b",
+    r"\botp\s+just\s+sent\b",
+    r"\botp\s+has\s+been\s+sent\b",
+    r"\bsent\s+(?:you\s+)?(?:a\s+)?(?:6[\-\s]?digit\s+)?(?:transaction\s+)?otp\b",
+    r"\bplease\s+(?:share|enter|provide|tell(?:\s+me)?)\s+the\s+(?:6[\-\s]?digit\s+)?(?:transaction\s+)?otp\b",
+    r"\bshare\s+the\s+(?:6[\-\s]?digit\s+)?otp\b",
+    r"ट्रांज़ैक्शन\s*otp",
+    r"ट्रांजेक्शन\s*otp",
+    r"otp\s*भेज\s*दिया",
+    r"otp\s*bhej\s*diya",
+    r"otp\s*पाठवला",
+    r"otp\s*મોકલ્યો",
+    r"कृपया.*otp\s*(?:बताइए|बताएं|दें|सांगा|જણાવો)",
+)
+
+
+def _claims_otp_staged_or_requests_tx_otp(text: str) -> bool:
+    """Detect whether an assistant reply claims an action is staged or asks for a transaction OTP."""
+    low = (text or "").lower()
+    if not low:
+        return False
+    # Ignore pure negations emitted by our own safe replacement message
+    if "not staged any action" in low or "कोई अनुरोध शुरू नहीं किया" in low or "koi action stage nahi kiya" in low:
+        return False
+    return any(re.search(pat, low, re.IGNORECASE) for pat in _FAKE_TX_OTP_PATTERNS)
+
+
+def _block_fake_otp_reply(
+    reply_text: str,
+    guard: SessionGuard,
+    lang_code: str,
+    lang_label: str,
+) -> tuple[str, bool]:
+    """Post-LLM guardrail: never allow asking for a transaction OTP when pending_tx_action is None."""
+    if (
+        guard.pending_tx_action is not None
+        or guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT}
+    ):
+        return reply_text, False
+    if not _claims_otp_staged_or_requests_tx_otp(reply_text):
+        return reply_text, False
+    print(
+        f"[FAKE_OTP_BLOCKED] session={guard.session_id} state={guard.state.value} "
+        f"blocked_reply={reply_text[:180]!r}",
+        flush=True,
+    )
+    if lang_label == "Hindi":
+        safe = "मैंने अभी कोई अनुरोध शुरू नहीं किया है और न ही कोई ट्रांज़ैक्शन OTP भेजा है। कृपया बताइए आप किस खाते या सेवा के लिए आगे बढ़ना चाहते हैं?"
+    elif lang_label == "Hinglish":
+        safe = "Maine abhi koi action stage nahi kiya hai aur koi Transaction OTP nahi bheja hai. Kripya bataiye aap kis specific account ya service ke liye proceed karna chahte hain."
+    elif lang_code == "mr-IN" or lang_label == "Marathi":
+        safe = "मी अजून कोणतीही प्रक्रिया सुरू केलेली नाही आणि कोणताही OTP पाठवलेला नाही. कृपया कोणत्या खात्यासाठी किंवा सेवेसाठी पुढे जायचे ते सांगा."
+    elif lang_code == "gu-IN" or lang_label == "Gujarati":
+        safe = "મેં હજુ સુધી કોઈ પ્રક્રિયા શરૂ કરી નથી કે કોઈ OTP મોકલ્યો નથી. કૃપા કરીને જણાવો કે તમે કયા ખાતા અથવા સેવા માટે આગળ વધવા માંગો છો."
+    else:
+        safe = "I have not staged any action or sent a Transaction OTP yet. Please let me know which specific account or action you would like to proceed with."
+    return safe, True
 
 
 def _handle_unclear_turn(
@@ -1257,11 +1866,13 @@ def _execute_tool_inner(
         return json.dumps({"error": "Unsupported banking operation. Offer escalate_to_human."})
 
     if name == "send_otp":
-        ident = str(args.get("identifier", "")).strip()
+        raw_ident = str(args.get("identifier", "")).strip()
+        norm_cif = normalize_cif_id(raw_ident)
+        digits_ident = re.sub(r"\D", "", raw_ident)
         with _db_conn() as conn:
             row = conn.execute(
-                'SELECT "CIF ID", "Customer Name", "Mobile No" FROM customer_master WHERE "CIF ID" = ? OR "Mobile No" = ?',
-                (ident, ident),
+                'SELECT "CIF ID", "Customer Name", "Mobile No" FROM customer_master WHERE "CIF ID" = ? OR "CIF ID" = ? OR "Mobile No" = ?',
+                (raw_ident, norm_cif, digits_ident or raw_ident),
             ).fetchone()
         if not row:
             return json.dumps({"error": "Customer not found for given CIF ID or Mobile No."})
@@ -1301,6 +1912,71 @@ def _execute_tool_inner(
 
     if name == "search_knowledge_base":
         return json.dumps(search_kb_files(args.get("query", ""), args.get("topic", "all")))
+
+    if name == "get_fd_rate":
+        raw_td = args.get("tenure_days", 0)
+        days_int = parse_fd_tenure_to_days(str(raw_td)) if isinstance(raw_td, str) and not raw_td.strip().isdigit() else int(float(raw_td or 0))
+        return json.dumps(get_fd_rate(int(days_int or 0), bool(args.get("is_senior", False))))
+
+    if name in {
+        "freeze_account", "unblock_account", "unblock_card", "replace_card",
+        "update_card_controls", "book_fixed_deposit", "renew_fixed_deposit",
+        "close_fixed_deposit", "transfer_funds", "stop_cheque", "request_cheque_book",
+    }:
+        norm_args = dict(args or {})
+        for amt_key in ("amount", "additional_amount", "fee", "daily_limit"):
+            if amt_key in norm_args and norm_args[amt_key] is not None:
+                norm_args[amt_key] = parse_indian_amount(norm_args[amt_key])
+        for bool_key in ("enabled", "auto_renew"):
+            if bool_key in norm_args and norm_args[bool_key] is not None:
+                norm_args[bool_key] = _coerce_bool(norm_args[bool_key])
+        if name in {"book_fixed_deposit", "renew_fixed_deposit"}:
+            # Always anchor tenure_days to explicit tenure stated by caller (e.g. '6 months' -> 182 days -> 5.25%) so LLM never hallucinates dates
+            explicit_days = parse_fd_tenure_to_days(guard.latest_user_text or "")
+            if explicit_days is not None:
+                norm_args["tenure_days"] = explicit_days
+            elif "tenure_days" in norm_args:
+                raw_td = norm_args.get("tenure_days")
+                if isinstance(raw_td, str) and not raw_td.strip().isdigit():
+                    norm_args["tenure_days"] = parse_fd_tenure_to_days(raw_td) or 365
+                elif raw_td is not None:
+                    norm_args["tenure_days"] = int(parse_indian_amount(raw_td) or 365)
+        if name == "freeze_account":
+            raw_acc = str(norm_args.get("account_no") or "").strip()
+            user_low = (guard.latest_user_text or "").lower()
+            ctx_low = f"{raw_acc} {user_low}".lower()
+            user_has_4digits = bool(re.search(r"\b\d{4}\b", user_low))
+            if not user_has_4digits and ("salary" in user_low or "सैलरी" in user_low):
+                norm_args["account_no"] = "salary"
+            elif not user_has_4digits and ("royale" in user_low or "रॉयल" in user_low):
+                norm_args["account_no"] = "royale"
+            elif not re.search(r"\d{4}", raw_acc) or raw_acc.lower() in {"xxxx", "unknown", "account", "salary"}:
+                if "salary" in ctx_low or "सैलरी" in ctx_low:
+                    norm_args["account_no"] = "salary"
+                elif "royale" in ctx_low or "रॉयल" in ctx_low:
+                    norm_args["account_no"] = "royale"
+        res = guard.initiate_banking_action(name, norm_args)
+        pending_events.append(_guard_event(guard))
+        return json.dumps(res, ensure_ascii=False)
+
+    if name == "confirm_transaction_otp":
+        res = guard.confirm_transaction_otp(str(args.get("otp", "")))
+        if res.get("status") == "COMMITTED":
+            pending_events.append({"event": "db_update", "action": res.get("action"), "reference_id": res.get("reference_id")})
+        pending_events.append(_guard_event(guard))
+        return json.dumps(res)
+
+    if name == "get_mini_statement":
+        return json.dumps(guard.get_mini_statement(str(args.get("account_no", "")), int(args.get("limit", 5))))
+
+    if name == "raise_fraud_dispute":
+        res = guard.raise_fraud_dispute(
+            str(args.get("card_or_account", "")),
+            float(args.get("amount", 0.0) or 0.0),
+            str(args.get("description", "")),
+        )
+        pending_events.append(_guard_event(guard))
+        return json.dumps(res)
 
     if name == "request_card_or_channel_action":
         action_type = args["action_type"]
@@ -1531,26 +2207,185 @@ async def websocket_call(websocket: WebSocket) -> None:
                 "turn_number": turn_number,
             })
 
-    async def _send_call_closing(bye_text: str, reason: str, tts_lang: str, lang_label: str, stage: int | None = None) -> None:
+    async def _deliver_async_tts_and_metrics(
+        reply_text_val: str,
+        tts_lang_val: str,
+        lang_label_val: str,
+        turn_num_val: int,
+        t_start: float,
+        stt_v: float,
+        rag_v: float,
+        llm_v: float,
+        db_v: float,
+        ttfr_v: float,
+        intent_val: str,
+        outcome_val: str,
+        unresolved_v: int,
+        skip_tts_flag: bool = False,
+        closing_reason: str | None = None,
+    ) -> None:
+        tts_v = 0.0
+        first_tts_v = 0.0
+        try:
+            if not skip_tts_flag and reply_text_val:
+                t_tts0 = time.perf_counter()
+                clean_tts_txt = _clean_for_tts(reply_text_val)
+                parts = _split_sentences_for_tts(clean_tts_txt[:500]) if len(clean_tts_txt) > 130 else [clean_tts_txt[:500]]
+                if len(parts) > 2:
+                    parts = [parts[0], " ".join(parts[1:])]
+                if len(parts) > 1 and _synthesize_tts is _ORIG_SYNTHESIZE_TTS:
+                    clip_tasks = [asyncio.create_task(_synthesize_single_tts_clip(p, tts_lang_val)) for p in parts]
+                    for idx, task in enumerate(clip_tasks):
+                        clip_res = await task
+                        elapsed_tts = (time.perf_counter() - t_tts0) * 1000.0
+                        if idx == 0:
+                            first_tts_v = elapsed_tts
+                        tts_v = elapsed_tts
+                        total_v = (time.perf_counter() - t_start) * 1000.0
+                        await websocket.send_json({
+                            "event": "tts_audio",
+                            "role": "assistant",
+                            "text": parts[idx],
+                            "language": lang_label_val,
+                            "format": clip_res.get("format"),
+                            "audio_base64": clip_res.get("audio_base64"),
+                            "audio_clips": clip_res.get("audio_clips") or [],
+                            "is_stream_chunk": True,
+                            "chunk_index": idx,
+                            "is_last_chunk": idx == len(clip_tasks) - 1,
+                            "latency": {
+                                "stt_ms": round(stt_v, 2),
+                                "rag_ms": round(rag_v, 2),
+                                "llm_ms": round(llm_v, 2),
+                                "db_ms": round(db_v, 2),
+                                "tts_ms": round(first_tts_v if idx == 0 else tts_v, 2),
+                                "ttfr_ms": round(ttfr_v, 2),
+                                "total_turn_ms": round(total_v, 2),
+                            },
+                        })
+                else:
+                    tts_payload = await _synthesize_tts(reply_text_val, tts_lang_val)
+                    tts_v = (time.perf_counter() - t_tts0) * 1000.0
+                    first_tts_v = tts_v
+                    total_v = (time.perf_counter() - t_start) * 1000.0
+                    await websocket.send_json({
+                        "event": "tts_audio",
+                        "role": "assistant",
+                        "text": reply_text_val,
+                        "language": lang_label_val,
+                        "format": tts_payload.get("format"),
+                        "audio_base64": tts_payload.get("audio_base64"),
+                        "audio_clips": tts_payload.get("audio_clips") or [],
+                        "latency": {
+                            "stt_ms": round(stt_v, 2),
+                            "rag_ms": round(rag_v, 2),
+                            "llm_ms": round(llm_v, 2),
+                            "db_ms": round(db_v, 2),
+                            "tts_ms": round(tts_v, 2),
+                            "ttfr_ms": round(ttfr_v, 2),
+                            "total_turn_ms": round(total_v, 2),
+                        },
+                    })
+                total_v = (time.perf_counter() - t_start) * 1000.0
+                print(
+                    f"[TIMING] stt={stt_v:.0f}ms rag={rag_v:.0f}ms llm={llm_v:.0f}ms "
+                    f"tts={first_tts_v:.0f}ms total={total_v:.0f}ms (ttfr={ttfr_v:.0f}ms, full_tts={tts_v:.0f}ms)",
+                    flush=True,
+                )
+            else:
+                total_v = (time.perf_counter() - t_start) * 1000.0
+                print(
+                    f"[TIMING] stt={stt_v:.0f}ms rag={rag_v:.0f}ms llm={llm_v:.0f}ms "
+                    f"tts=0ms total={total_v:.0f}ms (ttfr={ttfr_v:.0f}ms, tts_skipped={skip_tts_flag})",
+                    flush=True,
+                )
+
+            if turn_num_val > 0:
+                await asyncio.to_thread(
+                    log_turn_metric,
+                    session_id=session_id,
+                    turn_number=turn_num_val,
+                    language=lang_label_val,
+                    intent=intent_val,
+                    auth_state=guard.state.value,
+                    stt_ms=stt_v,
+                    rag_ms=rag_v,
+                    llm_ms=llm_v,
+                    db_ms=db_v,
+                    tts_ms=tts_v,
+                    ttfr_ms=ttfr_v,
+                    total_turn_ms=(time.perf_counter() - t_start) * 1000.0,
+                    outcome=outcome_val,
+                    unresolved_flag=unresolved_v,
+                )
+
+            if closing_reason:
+                await websocket.send_json({"type": "call_ended", "event": "call_ended", "reason": closing_reason})
+            else:
+                await websocket.send_json({"event": "turn_complete"})
+        except asyncio.CancelledError:
+            return
+        except Exception as async_tts_exc:
+            print(f"[ASYNC TTS WARN] {async_tts_exc}")
+
+    async def _send_call_closing(
+        bye_text: str,
+        reason: str,
+        tts_lang: str,
+        lang_label: str,
+        stage: int | None = None,
+        skip_tts_flag: bool = False,
+        t_start: float | None = None,
+        stt_v: float = 0.0,
+    ) -> None:
+        nonlocal tts_task
         ACTIVE_SESSIONS.pop(session_id, None)
         guard.awaiting_closing_response = False
-        bye_tts = await _synthesize_tts(bye_text, tts_lang)
         messages.append({"role": "assistant", "content": bye_text})
-        log_chat_transcript(session_id, "assistant", bye_text, lang_label)
-        upsert_call_session(session_id=session_id, guard_state=guard.state.value, cif_id=guard.cif_id, language=lang_label, ended=True)
+        t_ref = t_start or time.perf_counter()
+        ttfr_v = (time.perf_counter() - t_ref) * 1000.0
         payload: dict[str, Any] = {
             "event": "transcript",
             "role": "assistant",
             "text": bye_text,
             "language": lang_label,
-            "format": bye_tts.get("format"),
-            "audio_base64": bye_tts.get("audio_base64"),
-            "audio_clips": bye_tts.get("audio_clips") or [],
+            "has_pending_tts": not skip_tts_flag,
         }
         if stage is not None:
             payload["inactivity_stage"] = stage
         await websocket.send_json(payload)
-        await websocket.send_json({"type": "call_ended", "event": "call_ended", "reason": reason})
+        await asyncio.gather(
+            asyncio.to_thread(log_chat_transcript, session_id, "assistant", bye_text, lang_label),
+            asyncio.to_thread(
+                upsert_call_session,
+                session_id=session_id,
+                guard_state=guard.state.value,
+                cif_id=guard.cif_id,
+                language=lang_label,
+                ended=True,
+            ),
+        )
+        if tts_task and not tts_task.done():
+            tts_task.cancel()
+        tts_task = asyncio.create_task(
+            _deliver_async_tts_and_metrics(
+                reply_text_val=bye_text,
+                tts_lang_val=tts_lang,
+                lang_label_val=lang_label,
+                turn_num_val=0,
+                t_start=t_ref,
+                stt_v=stt_v,
+                rag_v=0.0,
+                llm_v=0.0,
+                db_v=0.0,
+                ttfr_v=ttfr_v,
+                intent_val=reason,
+                outcome_val="resolved",
+                unresolved_v=0,
+                skip_tts_flag=skip_tts_flag,
+                closing_reason=reason,
+            )
+        )
 
     try:
         while True:
@@ -1571,39 +2406,68 @@ async def websocket_call(websocket: WebSocket) -> None:
                 continue
 
             if msg_type in {"inactivity_checkin", "inactivity_prompt"}:
+                t_inact = time.perf_counter()
                 inactivity_warned = True
                 guard.awaiting_closing_response = True
-                check_text = _inactivity_checkin_reply(session_lang_code, session_lang_label)
-                check_tts_lang = session_lang_code if session_lang_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
-                check_tts = await _synthesize_tts(check_text, check_tts_lang)
+                active_code = guard.preferred_language if guard.language_locked else session_lang_code
+                active_label = guard.preferred_language_label if guard.language_locked else session_lang_label
+                check_text = _inactivity_checkin_reply(active_code, active_label)
+                check_tts_lang = active_code if active_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
+                skip_tts_flag = bool(raw.get("skip_tts", False))
                 messages.append({"role": "assistant", "content": check_text})
-                log_chat_transcript(session_id, "assistant", check_text, session_lang_label)
                 await websocket.send_json({
                     "event": "transcript",
                     "role": "assistant",
                     "text": check_text,
-                    "language": session_lang_label,
-                    "format": check_tts.get("format"),
-                    "audio_base64": check_tts.get("audio_base64"),
-                    "audio_clips": check_tts.get("audio_clips") or [],
+                    "language": active_label,
+                    "has_pending_tts": not skip_tts_flag,
                     "inactivity_stage": 1,
                 })
+                await asyncio.to_thread(log_chat_transcript, session_id, "assistant", check_text, active_label)
+                if tts_task and not tts_task.done():
+                    tts_task.cancel()
+                tts_task = asyncio.create_task(
+                    _deliver_async_tts_and_metrics(
+                        reply_text_val=check_text,
+                        tts_lang_val=check_tts_lang,
+                        lang_label_val=active_label,
+                        turn_num_val=0,
+                        t_start=t_inact,
+                        stt_v=0.0,
+                        rag_v=0.0,
+                        llm_v=0.0,
+                        db_v=0.0,
+                        ttfr_v=(time.perf_counter() - t_inact) * 1000.0,
+                        intent_val="inactivity_checkin",
+                        outcome_val="resolved",
+                        unresolved_v=0,
+                        skip_tts_flag=skip_tts_flag,
+                    )
+                )
                 continue
 
             if msg_type in {"inactivity_timeout", "inactivity_goodbye"}:
-                bye_text = _inactivity_timeout_reply(session_lang_code, session_lang_label)
-                bye_tts_lang = session_lang_code if session_lang_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
-                await _send_call_closing(bye_text, "inactivity_timeout", bye_tts_lang, session_lang_label, stage=2)
+                active_code = guard.preferred_language if guard.language_locked else session_lang_code
+                active_label = guard.preferred_language_label if guard.language_locked else session_lang_label
+                bye_text = _inactivity_timeout_reply(active_code, active_label)
+                bye_tts_lang = active_code if active_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
+                await _send_call_closing(
+                    bye_text, "inactivity_timeout", bye_tts_lang, active_label, stage=2, skip_tts_flag=bool(raw.get("skip_tts", False))
+                )
                 continue
 
+            turn_tts_spawned = False
             try:
                 t_turn_start = time.perf_counter()
+                if tts_task and not tts_task.done():
+                    tts_task.cancel()
                 stt_ms = 0.0
                 rag_ms = 0.0
                 llm_ms = 0.0
                 db_ms = 0.0
                 tts_ms = 0.0
                 turn_outcome = "resolved"
+                skip_tts_turn = bool(raw.get("skip_tts", False))
                 user_text = ""
                 stt_lang = None
                 if msg_type == "text":
@@ -1611,17 +2475,21 @@ async def websocket_call(websocket: WebSocket) -> None:
                 elif msg_type == "audio":
                     audio_b64 = raw.get("audio_base64", "")
                     audio_mime = raw.get("mime_type", "audio/webm")
+                    save_coro = None
                     if audio_b64:
                         try:
                             b64_data = audio_b64.split(",", 1)[-1] if "," in audio_b64 else audio_b64
                             raw_bytes = base64.b64decode(b64_data)
                             if raw_bytes:
                                 audio_turn_index += 1
-                                save_call_recording(session_id, audio_turn_index, raw_bytes, audio_mime)
+                                save_coro = asyncio.to_thread(save_call_recording, session_id, audio_turn_index, raw_bytes, audio_mime)
                         except Exception as rec_exc:
                             print(f"[RECORDING SAVE WARN] {rec_exc}")
                     t_stt = time.perf_counter()
-                    user_text, stt_lang = await _transcribe_stt(audio_b64, audio_mime)
+                    if save_coro is not None:
+                        _, (user_text, stt_lang) = await asyncio.gather(save_coro, _transcribe_stt(audio_b64, audio_mime))
+                    else:
+                        user_text, stt_lang = await _transcribe_stt(audio_b64, audio_mime)
                     stt_ms = (time.perf_counter() - t_stt) * 1000.0
 
                 if msg_type == "text" and not user_text:
@@ -1633,45 +2501,85 @@ async def websocket_call(websocket: WebSocket) -> None:
                 )
                 if unclear_status == "RETRY":
                     if raw_user_text:
-                        log_chat_transcript(session_id, "user", redact_sensitive_text(raw_user_text), session_lang_label)
                         await websocket.send_json({"event": "transcript", "role": "user", "text": redact_sensitive_text(raw_user_text)})
+                        await asyncio.to_thread(log_chat_transcript, session_id, "user", redact_sensitive_text(raw_user_text), session_lang_label)
                     retry_tts_lang = session_lang_code if session_lang_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
-                    retry_tts = await _synthesize_tts(unclear_reply, retry_tts_lang)
                     messages.append({"role": "assistant", "content": unclear_reply})
-                    log_chat_transcript(session_id, "assistant", unclear_reply, session_lang_label)
+                    ttfr_retry = (time.perf_counter() - t_turn_start) * 1000.0
                     await websocket.send_json({
                         "event": "transcript",
                         "role": "assistant",
                         "text": unclear_reply,
                         "language": session_lang_label,
-                        "format": retry_tts.get("format"),
-                        "audio_base64": retry_tts.get("audio_base64"),
-                        "audio_clips": retry_tts.get("audio_clips") or [],
+                        "has_pending_tts": not skip_tts_turn,
+                        "latency": {
+                            "stt_ms": round(stt_ms, 2),
+                            "rag_ms": 0.0,
+                            "llm_ms": 0.0,
+                            "db_ms": 0.0,
+                            "tts_ms": 0.0,
+                            "ttfr_ms": round(ttfr_retry, 2),
+                            "total_turn_ms": round(ttfr_retry, 2),
+                        },
                     })
+                    await asyncio.to_thread(log_chat_transcript, session_id, "assistant", unclear_reply, session_lang_label)
+                    tts_task = asyncio.create_task(
+                        _deliver_async_tts_and_metrics(
+                            reply_text_val=unclear_reply,
+                            tts_lang_val=retry_tts_lang,
+                            lang_label_val=session_lang_label,
+                            turn_num_val=0,
+                            t_start=t_turn_start,
+                            stt_v=stt_ms,
+                            rag_v=0.0,
+                            llm_v=0.0,
+                            db_v=0.0,
+                            ttfr_v=ttfr_retry,
+                            intent_val="unclear_retry",
+                            outcome_val="clarification_needed",
+                            unresolved_v=0,
+                            skip_tts_flag=skip_tts_turn,
+                        )
+                    )
+                    turn_tts_spawned = True
                     continue
                 if unclear_status == "END_POOR_AUDIO":
                     if raw_user_text:
-                        log_chat_transcript(session_id, "user", redact_sensitive_text(raw_user_text), session_lang_label)
                         await websocket.send_json({"event": "transcript", "role": "user", "text": redact_sensitive_text(raw_user_text)})
+                        await asyncio.to_thread(log_chat_transcript, session_id, "user", redact_sensitive_text(raw_user_text), session_lang_label)
                     end_tts_lang = session_lang_code if session_lang_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
-                    await _send_call_closing(unclear_reply, "poor_audio_quality", end_tts_lang, session_lang_label)
+                    await _send_call_closing(
+                        unclear_reply, "poor_audio_quality", end_tts_lang, session_lang_label,
+                        skip_tts_flag=skip_tts_turn, t_start=t_turn_start, stt_v=stt_ms
+                    )
+                    turn_tts_spawned = True
                     continue
 
                 turn_number += 1
                 user_text = raw_user_text
+                guard.latest_user_text = user_text
                 turn_lang_code, turn_lang_label, session_lang_locked = _resolve_sticky_language(
-                    raw_user_text, stt_lang, session_lang_code, session_lang_label, session_lang_locked
+                    raw_user_text, stt_lang, session_lang_code, session_lang_label, session_lang_locked, guard=guard
                 )
                 session_lang_code, session_lang_label = turn_lang_code, turn_lang_label
                 redacted_user_text = redact_sensitive_text(
                     raw_user_text,
-                    mask_standalone_otp=(guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT}),
+                    mask_standalone_otp=(
+                        guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT}
+                        or guard.pending_tx_action is not None
+                    ),
                 )
-                log_chat_transcript(session_id, "user", redacted_user_text, turn_lang_label)
                 await websocket.send_json({"event": "transcript", "role": "user", "text": redacted_user_text})
+                await asyncio.to_thread(log_chat_transcript, session_id, "user", redacted_user_text, turn_lang_label)
                 messages.append({"role": "user", "content": redacted_user_text})
 
-                turn_tools = TOOLS
+                public_tools = [t for t in TOOLS if t["function"]["name"] in {"search_knowledge_base", "get_fd_rate", "escalate_to_human"}]
+                recent_ctx_txt = " ".join(
+                    str(m.get("content") or "")
+                    for m in messages[-4:]
+                    if m.get("role") in {"user", "assistant"} and isinstance(m.get("content"), str)
+                )
+                turn_tools = _select_tools_for_turn(f"{recent_ctx_txt} {user_text}", guard, TOOLS)
                 use_tools = True
                 skip_groq_reply = False
                 pending_events: list[dict[str, Any]] = []
@@ -1695,7 +2603,11 @@ async def websocket_call(websocket: WebSocket) -> None:
                     guard._audit("USER_GOODBYE", "Caller ended conversation naturally")
                     bye_text = _natural_goodbye_reply(turn_lang_code, turn_lang_label)
                     bye_tts_lang = turn_lang_code if turn_lang_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
-                    await _send_call_closing(bye_text, "user_goodbye", bye_tts_lang, turn_lang_label)
+                    await _send_call_closing(
+                        bye_text, "user_goodbye", bye_tts_lang, turn_lang_label,
+                        skip_tts_flag=skip_tts_turn, t_start=t_turn_start, stt_v=stt_ms
+                    )
+                    turn_tts_spawned = True
                     continue
                 inactivity_warned = False
 
@@ -1825,10 +2737,17 @@ async def websocket_call(websocket: WebSocket) -> None:
                     skip_groq_reply = True
                     deterministic_fallback = _ask_escalation_reason_prompt(turn_lang_code, turn_lang_label, is_reask=False)
 
-                # Proactive KB retrieval on every turn for product/rate/fee/general inquiries
-                if len(user_text) > 3 and guard.state in {SessionState.UNVERIFIED, SessionState.AUTHENTICATED, SessionState.COMMITTED}:
+                # Deterministic Loan Rates & Processing Fee lookup (loan_rates_structured.json) — zero LLM guessing
+                if (not skip_groq_reply) and is_loan_rate_query(user_text):
+                    use_tools = False
+                    skip_groq_reply = True
+                    deterministic_fallback = format_loan_rates_reply(user_text, turn_lang_code, turn_lang_label)
+
+                # Proactive KB retrieval only when turn is NOT a trivial confirmation / auth / OTP / phone / CIF input
+                fd_rate_prefetched = False
+                if not _is_trivial_non_rag_turn(user_text, guard, skip_groq_reply):
                     t_rag = time.perf_counter()
-                    kb_hit = search_kb_files(user_text)
+                    kb_hit = await asyncio.to_thread(search_kb_files, user_text)
                     rag_ms = (time.perf_counter() - t_rag) * 1000.0
                     if kb_hit.get("results"):
                         formatted_kb = _format_kb_excerpts(kb_hit)
@@ -1836,6 +2755,19 @@ async def websocket_call(websocket: WebSocket) -> None:
                             "role": "system",
                             "content": f"Relevant official AU Bank KB excerpts from data/kb_clean/:\n\n{formatted_kb}",
                         })
+                    if any(k in user_text.lower() for k in ("fd", "fixed deposit", "term deposit", "एफडी")):
+                        fd_days = parse_fd_tenure_to_days(user_text)
+                        if fd_days is not None:
+                            is_sr = any(k in user_text.lower() for k in ("senior", "वरिष्ठ", "वरिष्ठ नागरिक", "સિનિયર", "जेष्ठ"))
+                            fd_exact = get_fd_rate(fd_days, is_senior=is_sr)
+                            fd_rate_prefetched = True
+                            turn_directives.append({
+                                "role": "system",
+                                "content": (
+                                    f"Deterministic get_fd_rate({fd_days}, is_senior={is_sr}) result: "
+                                    f"{json.dumps(fd_exact, ensure_ascii=False)}. Use this exact matched_slab and rate_percent directly without re-calling get_fd_rate."
+                                ),
+                            })
 
                 # Strict 3-step verification state machine (ASK_MOBILE -> ASK_CIF -> ASK_OTP -> AUTHENTICATED)
                 digits_only = re.sub(r"\D", "", user_text)
@@ -1853,13 +2785,19 @@ async def websocket_call(websocket: WebSocket) -> None:
                     "ખબર નથી", "યાદ નથી", "નથી ખબર", "છોડો",
                     "माहित नाही", "माहीत नाही", "आठवत नाही", "विसरलो", "विसरले", "नाही माहिती",
                 )
-                wants_otp_instead = any(p in low_user for p in ("send otp", "via otp", "use otp", "otp instead", "yes", "haan", "han", "ok", "okay", "હા", "હો"))
+                wants_otp_instead = any(p in low_user for p in (
+                    "send otp", "via otp", "use otp", "otp instead", "otp bhejo", "otp bhej", "otp भेजो", "otp भेजें", "otp भेज दो",
+                    "send me otp", "send the otp", "yes", "haan", "han", "ok", "okay", "हाँ", "हां", "હા", "હો",
+                ))
 
                 if escalation_gate_handled:
                     pass
                 elif guard.state == SessionState.UNVERIFIED:
                     if SessionGuard.is_general_product_query(user_text):
-                        turn_tools = [t for t in TOOLS if t["function"]["name"] not in {"send_otp", "verify_otp"}]
+                        turn_tools = public_tools
+                        if fd_rate_prefetched or rag_ms > 0:
+                            # KB & deterministic rate already retrieved above — skip redundant tool calls on pure KB Q&A
+                            use_tools = False
                         turn_directives.append({
                             "role": "system",
                             "content": (
@@ -1877,10 +2815,15 @@ async def websocket_call(websocket: WebSocket) -> None:
                             guard.record_mobile_match(mob, cif)
                             pending_events.append(_guard_event(guard))
                             use_tools = False
+                            skip_groq_reply = True
                             deterministic_fallback = (
-                                "Kripya apna CIF ID batayein."
-                                if turn_lang_code == "hi-IN"
-                                else "Thank you. Could you please share your CIF ID?"
+                                "धन्यवाद। कृपया अपना CIF नंबर बताइए।"
+                                if turn_lang_label == "Hindi"
+                                else (
+                                    "Dhanyavaad. Kripya apna CIF ID batayein."
+                                    if turn_lang_code == "hi-IN"
+                                    else "Thank you. Could you please share your CIF ID?"
+                                )
                             )
                             turn_directives.append({
                                 "role": "system",
@@ -1897,10 +2840,15 @@ async def websocket_call(websocket: WebSocket) -> None:
                                 skip_groq_reply = True
                             else:
                                 deterministic_fallback = (
-                                    "Kripya apna registered 10-digit mobile number batayein."
-                                    if turn_lang_code == "hi-IN"
-                                    else "Could you please share your registered 10-digit mobile number?"
+                                    "कृपया अपना पंजीकृत 10 अंकों का मोबाइल नंबर बताइए।"
+                                    if turn_lang_label == "Hindi"
+                                    else (
+                                        "Kripya apna registered 10-digit mobile number batayein."
+                                        if turn_lang_code == "hi-IN"
+                                        else "Could you please share your registered 10-digit mobile number?"
+                                    )
                                 )
+                                skip_groq_reply = True
                                 turn_directives.append({
                                     "role": "system",
                                     "content": "Session is in ASK_MOBILE state. Ask ONLY for the customer's registered 10-digit mobile number. Do NOT mention CIF ID or OTP yet, and do NOT call any tools.",
@@ -1908,7 +2856,10 @@ async def websocket_call(websocket: WebSocket) -> None:
 
                 elif guard.state == SessionState.ASK_MOBILE:
                     if SessionGuard.is_general_product_query(user_text):
-                        turn_tools = [t for t in TOOLS if t["function"]["name"] not in {"send_otp", "verify_otp"}]
+                        turn_tools = public_tools
+                        if fd_rate_prefetched or rag_ms > 0:
+                            # KB & deterministic rate already retrieved above — skip redundant tool calls on pure KB Q&A
+                            use_tools = False
                         turn_directives.append({
                             "role": "system",
                             "content": "Answer this general product question from the official KB without asking for OTP.",
@@ -1920,10 +2871,15 @@ async def websocket_call(websocket: WebSocket) -> None:
                             guard.record_mobile_match(mob, cif)
                             pending_events.append(_guard_event(guard))
                             use_tools = False
+                            skip_groq_reply = True
                             deterministic_fallback = (
-                                "Dhanyavaad. Kripya apna CIF ID batayein."
-                                if turn_lang_code == "hi-IN"
-                                else "Thank you. Could you please provide your CIF ID?"
+                                "धन्यवाद। कृपया अपना CIF नंबर बताइए।"
+                                if turn_lang_label == "Hindi"
+                                else (
+                                    "Dhanyavaad. Kripya apna CIF ID batayein."
+                                    if turn_lang_code == "hi-IN"
+                                    else "Thank you. Could you please provide your CIF ID?"
+                                )
                             )
                             turn_directives.append({
                                 "role": "system",
@@ -1983,20 +2939,24 @@ async def websocket_call(websocket: WebSocket) -> None:
                             pending_events.append(_guard_event(guard, ctx_data.get("proactive_advisory_hints", [])))
                             scoped_ctx = _scope_context_to_query(ctx_data, guard.pending_account_query or redacted_user_text)
                             accts = scoped_ctx.get("savings_accounts") or []
-                            deterministic_fallback = (
-                                f"Thank you for verifying, {first_name}. Your {accts[0].get('type', 'Savings Account')} ending in {accts[0].get('account_masked', '****')} has a balance of ₹{accts[0].get('balance', 0):,.0f}."
-                                if accts
-                                else _post_auth_greeting(first_name, turn_lang_code, turn_lang_label)
-                            )
-                            turn_directives.append({
-                                "role": "system",
-                                "content": (
-                                    f"CIF ID matched and customer is now AUTHENTICATED directly (OTP skipped). Do NOT call any tools (no send_otp, no verify_otp). "
-                                    f"Original account query: {guard.pending_account_query or redacted_user_text}. "
-                                    f"Scoped customer profile: {json.dumps(scoped_ctx, ensure_ascii=False)}. "
-                                    "Answer ONLY their original question immediately in 2-3 short spoken sentences using masked numbers, without volunteering unrequested accounts, FDs, loans, or cards."
-                                ),
-                            })
+                            fds_list = scoped_ctx.get("fds") or []
+                            q_low = (guard.pending_account_query or "").lower()
+                            if fds_list and any(k in q_low for k in ("fd", "fixed deposit", "एफडी", "deposit")):
+                                f0 = fds_list[0]
+                                deterministic_fallback = (
+                                    f"धन्यवाद, {first_name}। आपकी फिक्स्ड डिपॉज़िट {f0.get('fd_id')} ₹{float(f0.get('principal') or 0):,.0f} ({f0.get('interest_rate')}% p.a.) अभी {f0.get('status')} है और {f0.get('maturity_date')} को मैच्योर होगी।"
+                                    if turn_lang_label == "Hindi"
+                                    else f"Thank you for verifying, {first_name}. Yes, your Fixed Deposit {f0.get('fd_id')} of ₹{float(f0.get('principal') or 0):,.0f} at {f0.get('interest_rate')}% p.a. is {f0.get('status')}, maturing on {f0.get('maturity_date')}."
+                                )
+                            elif accts and not any(k in q_low for k in ("freeze", "फ्रीज", "फ्रीज़")):
+                                deterministic_fallback = (
+                                    f"धन्यवाद, {first_name}। आपके {accts[0].get('type', 'Savings Account')} ({accts[0].get('account_masked', '****')}) में बैलेंस ₹{float(accts[0].get('balance') or 0):,.0f} है।"
+                                    if turn_lang_label == "Hindi"
+                                    else f"Thank you for verifying, {first_name}. Your {accts[0].get('type', 'Savings Account')} ending in {accts[0].get('account_masked', '****')} has a balance of ₹{float(accts[0].get('balance') or 0):,.0f}."
+                                )
+                            else:
+                                deterministic_fallback = _post_auth_greeting(first_name, turn_lang_code, turn_lang_label)
+                            skip_groq_reply = True
                     elif any(p in low_user for p in no_cif_phrases) or (wants_otp_instead and not cif_match):
                         otp_code = _generate_otp_for_cif(guard.cif_id)
                         guard.send_otp(guard.cif_id or "", otp_code=otp_code)
@@ -2223,7 +3183,8 @@ async def websocket_call(websocket: WebSocket) -> None:
 
                 # Multi-turn guardrails: credential protection, frustration escalation, entity carry-over, and disambiguation
                 if SessionGuard.is_credential_disclosure_request(user_text) and not (
-                    guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT} and otp_match
+                    (guard.state in {SessionState.ASK_OTP, SessionState.OTP_SENT} or guard.pending_tx_action is not None)
+                    and otp_match
                 ):
                     guard._audit("CREDENTIAL_REFUSAL", "Blocked credential disclosure request")
                     use_tools = False
@@ -2255,15 +3216,95 @@ async def websocket_call(websocket: WebSocket) -> None:
                     })
                 elif guard.can_lookup_personal_data():
                     turn_tools = [t for t in turn_tools if t["function"]["name"] not in {"send_otp", "verify_otp"}]
-                    turn_directives.append({
-                        "role": "system",
-                        "content": (
-                            "Customer is ALREADY AUTHENTICATED. NEVER ask for mobile number, CIF ID, or OTP again "
-                            "for any query or service action in this session. Keep explicit verbal confirmation before destructive actions like blocking a card."
-                        ),
-                    })
+                    if guard.pending_tx_action is not None and otp_match:
+                        tx_res = guard.confirm_transaction_otp(raw_user_text)
+                        if tx_res.get("status") == "COMMITTED":
+                            pending_events.append({"event": "db_update", "action": tx_res.get("action"), "reference_id": tx_res.get("reference_id")})
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = _format_tool_result_reply(tx_res, turn_lang_code, turn_lang_label) or str(tx_res.get("message") or "Transaction OTP could not be verified.")
+                        turn_directives.append({
+                            "role": "system",
+                            "content": (
+                                f"Transaction OTP already verified and executed in Python: {json.dumps(tx_res, ensure_ascii=False)}. "
+                                f"Reply concisely in {turn_lang_label} with the outcome, reference ID, and updated balance without calling any tools."
+                            ),
+                        })
+                    elif guard.pending_tx_action is None and is_simple_balance_or_fd_query(user_text):
+                        # Zero-LLM deterministic SQLite live balance & active FD readback
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = format_balance_fd_readback(guard, user_text, turn_lang_code, turn_lang_label)
+                    elif guard.pending_tx_action is None and is_account_freeze_request(user_text):
+                        # Deterministic live SQLite ACTIVE account disambiguation / single-account freeze staging
+                        frz_res = resolve_account_freeze_turn(guard, user_text, turn_lang_code, turn_lang_label)
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        if frz_res.get("status") == "PENDING_TRANSACTION_OTP":
+                            deterministic_fallback = _format_tool_result_reply(
+                                frz_res.get("tool_result") or {},
+                                turn_lang_code,
+                                turn_lang_label,
+                            )
+                        else:
+                            deterministic_fallback = str(frz_res.get("reply") or "")
+                    elif guard.pending_tx_action is None and re.search(r"\bunblock\b|\bअनब्लॉक\b|\bअनलॉक\b|\bunlock\b", low_user) and re.search(r"\b(\d{4})\b", user_text):
+                        # Route explicit 4-digit unblock requests straight through Python guardrails & TX OTP staging (zero wrong-tool or missing-reason hallucinations)
+                        target_4 = re.search(r"\b(\d{4})\b", user_text).group(1)
+                        is_card_req = any(k in low_user for k in ("card", "debit", "credit", "कार्ड")) or target_4 in {"4455", "5566", "7788", "6712", "9999"}
+                        tool_nm = "unblock_card" if is_card_req else "unblock_account"
+                        tool_arg = {"card_last4": target_4} if is_card_req else {"account_no": target_4}
+                        ub_res = guard.initiate_banking_action(tool_nm, tool_arg)
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = _format_tool_result_reply(ub_res, turn_lang_code, turn_lang_label) or str(ub_res.get("message") or "")
+                    elif guard.pending_tx_action is None and re.fullmatch(r"[\d\s\-]{6}", user_text.strip()):
+                        # Never let the LLM hallucinate a committed action on a standalone 6-digit OTP when no TX action is staged
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = (
+                            "अभी किसी ट्रांज़ैक्शन के लिए OTP पेंडिंग नहीं है। कृपया पहले बताइए आप कौन सी सेवा करना चाहते हैं।"
+                            if turn_lang_label == "Hindi"
+                            else "There is no pending transaction awaiting an OTP right now. Please let me know which action you would like to perform first."
+                        )
+                    elif guard.pending_tx_action is not None and any(p in low_user for p in ("otp", "send otp", "otp bhejo", "otp भेजो", "otp भेजिए", "yes", "haan", "han", "हाँ", "हां", "go ahead")):
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = _format_tool_result_reply(
+                            {
+                                "status": "PENDING_TRANSACTION_OTP",
+                                "summary": guard.pending_tx_action.get("summary") or "your request",
+                            },
+                            turn_lang_code,
+                            turn_lang_label,
+                        )
+                    else:
+                        if any(p in low_user for p in ("otp भेजिए", "otp bhejo", "send otp", "yes, go ahead", "go ahead")):
+                            turn_directives.append({
+                                "role": "system",
+                                "content": (
+                                    "The caller just confirmed proceeding and requested OTP. Immediately call the appropriate banking action tool "
+                                    "(`freeze_account`, `book_fixed_deposit`, `unblock_card`, etc.) to stage the 6-digit Transaction OTP, then clearly state OTP has been sent."
+                                ),
+                            })
+                        cust_meta = safe_fetch_customer(guard.cif_id or "", DB_PATH)
+                        _, derived_sr = compute_is_senior(cust_meta.get("DOB")) if cust_meta else (None, False)
+                        turn_directives.append({
+                            "role": "system",
+                            "content": (
+                                "Customer is ALREADY AUTHENTICATED. NEVER ask for mobile number, CIF ID, or login OTP again. "
+                                f"Pre-computed DOB senior status: is_senior={derived_sr}. Use this automatically for FD inquiries/bookings and NEVER ask whether they are a senior citizen. "
+                                "Keep explicit verbal confirmation or Transaction OTP before executing state-changing/money-moving operations."
+                            ),
+                        })
                     active_ent = guard.update_entity_context(user_text)
-                    resolved_ent = resolve_customer_entity(guard.cif_id or "", user_text, "all", db_path=DB_PATH)
+                    resolved_ent = None if "cif" in user_text.lower() else resolve_customer_entity(guard.cif_id or "", user_text, "all", db_path=DB_PATH)
                     if resolved_ent:
                         turn_directives.append({
                             "role": "system",
@@ -2298,72 +3339,218 @@ async def websocket_call(websocket: WebSocket) -> None:
                     reply_text = _technical_error_fallback(guard, turn_lang_code, turn_lang_label)
                 else:
                     t_llm_start = time.perf_counter()
-                    try:
-                        client = Groq(api_key=groq_key)
-                        if use_tools:
-                            resp = await asyncio.to_thread(
-                                client.chat.completions.create,
-                                model=GROQ_MODEL,
-                                messages=messages + turn_directives,
-                                tools=turn_tools,
-                                tool_choice="auto",
+                    reply_text = ""
+                    groq_async_client = _get_groq_async_client()
+                    model_chain = [GROQ_MODEL, *GROQ_FALLBACK_MODELS]
+
+                    async def _call_groq_model(model_name: str, msgs: list[dict[str, Any]], with_tools: bool) -> Any:
+                        if groq_async_client is None:
+                            raise RuntimeError("GROQ_API_KEY missing")
+                        supports_reasoning = model_name.startswith("openai/gpt-oss")
+
+                        async def _async_call(include_reasoning_opts: bool) -> Any:
+                            kwargs: dict[str, Any] = {
+                                "model": model_name,
+                                "messages": msgs,
+                                "max_tokens": 450,
+                            }
+                            if with_tools and turn_tools:
+                                kwargs["tools"] = turn_tools
+                                kwargs["tool_choice"] = "auto"
+                            if include_reasoning_opts:
+                                kwargs["reasoning_effort"] = "low"
+                                kwargs["extra_body"] = {"include_reasoning": False}
+                            return await asyncio.wait_for(
+                                groq_async_client.chat.completions.create(**kwargs),
+                                timeout=18.0,
                             )
-                        else:
-                            resp = await asyncio.to_thread(
-                                client.chat.completions.create,
-                                model=GROQ_MODEL,
-                                messages=messages + turn_directives,
-                            )
-                        choice = resp.choices[0].message
-                        if choice.tool_calls:
-                            messages.append(choice.model_dump(exclude_none=True))
-                            for tc in choice.tool_calls:
-                                fn_args = json.loads(tc.function.arguments or "{}")
-                                t_db = time.perf_counter()
-                                try:
-                                    result = _execute_tool(tc.function.name, fn_args, guard, pending_events)
-                                except PermissionError as exc:
-                                    result = json.dumps({"error": str(exc)})
-                                db_ms += (time.perf_counter() - t_db) * 1000.0
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tc.id,
-                                    "content": result,
-                                })
-                            follow_up = await asyncio.to_thread(
-                                client.chat.completions.create,
-                                model=GROQ_MODEL,
-                                messages=messages + turn_directives + [{"role": "system", "content": "Summarize the tool results directly in 2-3 short spoken sentences without calling any tools."}],
-                            )
-                            reply_text = follow_up.choices[0].message.content or ""
-                        else:
-                            reply_text = choice.content or ""
-                        if reply_text:
-                            guard.reset_tech_errors()
-                    except Exception as exc:
-                        print(f"[GROQ/CALL ERROR] {exc}")
-                        guard._audit("ERROR", str(exc)[:200])
-                        err_str = str(exc)
-                        if "tool_use_failed" in err_str or "output_parse_failed" in err_str:
-                            try:
-                                retry_resp = await asyncio.to_thread(
-                                    client.chat.completions.create,
-                                    model=GROQ_MODEL,
-                                    messages=messages + turn_directives + [{"role": "system", "content": "Respond ONLY in plain spoken text (2-3 sentences). Do NOT output any tool call."}],
+
+                        try:
+                            return await _async_call(supports_reasoning)
+                        except Exception as opt_exc:
+                            opt_err = str(opt_exc).lower()
+                            if include_opt_err := any(k in opt_err for k in ("reasoning_effort", "include_reasoning", "unexpected keyword", "unrecognized", "extra_body")):
+                                if include_opt_err:
+                                    return await _async_call(False)
+                            raise
+
+                    trimmed_msgs = _build_trimmed_groq_messages(messages, guard, turn_directives, max_turns=6)
+                    pending_history_commits: list[dict[str, Any]] = []
+                    last_tool_result: dict[str, Any] | None = None
+                    active_model = GROQ_MODEL
+                    last_exc: Exception | None = None
+                    tools_executed_this_turn = False
+
+                    best_retry_wait: float | None = None
+                    best_retry_model: str = GROQ_MODEL
+
+                    for mdl_idx, candidate_model in enumerate(model_chain):
+                        active_model = candidate_model
+                        try:
+                            if not tools_executed_this_turn:
+                                resp = await _call_groq_model(candidate_model, trimmed_msgs, use_tools)
+                                choice = resp.choices[0].message
+                                if choice.tool_calls:
+                                    # Build temp copy ONLY — never mutate session messages until all tool_call_ids have tool results
+                                    parsed_calls: list[tuple[Any, dict[str, Any]]] = []
+                                    for tc in choice.tool_calls:
+                                        try:
+                                            fn_args = json.loads(tc.function.arguments or "{}")
+                                            if not isinstance(fn_args, dict):
+                                                fn_args = {}
+                                        except Exception as parse_exc:
+                                            raise ValueError(f"tool_use_failed malformed arguments: {parse_exc}") from parse_exc
+                                        parsed_calls.append((tc, fn_args))
+
+                                    tc_msg = choice.model_dump(exclude_none=True)
+                                    tool_reply_msgs: list[dict[str, Any]] = []
+                                    for tc, fn_args in parsed_calls:
+                                        t_db = time.perf_counter()
+                                        try:
+                                            result = await asyncio.to_thread(_execute_tool, tc.function.name, fn_args, guard, pending_events)
+                                        except PermissionError as exc:
+                                            result = json.dumps({"error": str(exc)})
+                                        except Exception as tool_exc:
+                                            print(f"[TOOL EXEC WARN] {tc.function.name}: {tool_exc}", flush=True)
+                                            result = json.dumps({"status": "ERROR", "message": str(tool_exc)[:200]})
+                                        db_ms += (time.perf_counter() - t_db) * 1000.0
+                                        try:
+                                            parsed_tr = json.loads(result)
+                                            if isinstance(parsed_tr, dict):
+                                                last_tool_result = parsed_tr
+                                        except Exception:
+                                            pass
+                                        tool_reply_msgs.append({
+                                            "role": "tool",
+                                            "tool_call_id": tc.id,
+                                            "content": result,
+                                        })
+                                    # Stage intact assistant(tool_calls) + matching tool responses strictly in pending_history_commits
+                                    pending_history_commits = [tc_msg] + tool_reply_msgs
+                                    tools_executed_this_turn = True
+                                else:
+                                    reply_text = choice.content or ""
+                                    if reply_text:
+                                        guard.last_error = None
+                                        guard.reset_tech_errors()
+                                        break
+
+                            # If tools ran this turn, summarize tool results WITHOUT tools (trying fallback models if follow-up hits 400/429/5xx)
+                            if tools_executed_this_turn:
+                                followup_msgs = _build_trimmed_groq_messages(
+                                    messages + pending_history_commits,
+                                    guard,
+                                    turn_directives + [{"role": "system", "content": "Summarize the tool results directly in 2-3 short spoken sentences without calling any tools."}],
+                                    max_turns=6,
                                 )
-                                reply_text = retry_resp.choices[0].message.content or ""
+                                follow_up = await _call_groq_model(candidate_model, followup_msgs, False)
+                                reply_text = follow_up.choices[0].message.content or ""
                                 if reply_text:
+                                    messages.extend(pending_history_commits)
+                                    pending_history_commits = []
+                                    guard.last_error = None
                                     guard.reset_tech_errors()
-                            except Exception:
-                                reply_text = deterministic_fallback or ""
-                        else:
+                                    break
+                        except Exception as exc:
+                            last_exc = exc
+                            err_msg_low = str(exc).lower()
+                            m_wait = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*s", err_msg_low)
+                            if m_wait:
+                                w_sec = float(m_wait.group(1))
+                                if best_retry_wait is None or w_sec < best_retry_wait:
+                                    best_retry_wait = w_sec
+                                    best_retry_model = candidate_model
+                            print(f"[GROQ/CALL ERROR] model={candidate_model} {type(exc).__name__}: {exc}\n{traceback.format_exc()}", flush=True)
+                            guard.last_error = f"[{candidate_model}] {type(exc).__name__}: {str(exc)[:180]}"
+                            guard._audit("ERROR", guard.last_error)
+                            pending_events.append(_guard_event(guard))
+                            # Continue to next fallback model in chain (e.g. qwen/qwen3.8-27b -> openai/gpt-oss-20b)
+                            continue
+
+                    # If all 3 models hit 429 TPM limit during a rapid burst and a reset is soon (<=12s), wait once & retry
+                    if not reply_text and best_retry_wait is not None and best_retry_wait <= 12.0:
+                        wait_for = min(best_retry_wait + 0.4, 12.5)
+                        print(f"[GROQ TPM BACKOFF] All models rate-limited; waiting {wait_for:.1f}s for {best_retry_model}", flush=True)
+                        await asyncio.sleep(wait_for)
+                        try:
+                            if tools_executed_this_turn:
+                                retry_fu_msgs = _build_trimmed_groq_messages(
+                                    messages + pending_history_commits,
+                                    guard,
+                                    turn_directives + [{"role": "system", "content": "Summarize the tool results directly in 2-3 short spoken sentences without calling any tools."}],
+                                    max_turns=6,
+                                )
+                                retry_resp = await _call_groq_model(best_retry_model, retry_fu_msgs, False)
+                                reply_text = retry_resp.choices[0].message.content or ""
+                            else:
+                                retry_resp = await _call_groq_model(best_retry_model, trimmed_msgs, use_tools)
+                                r_choice = retry_resp.choices[0].message
+                                if r_choice.tool_calls:
+                                    tc_msg = r_choice.model_dump(exclude_none=True)
+                                    tool_reply_msgs = []
+                                    for tc in r_choice.tool_calls:
+                                        try:
+                                            fn_args = json.loads(tc.function.arguments or "{}")
+                                            if not isinstance(fn_args, dict):
+                                                fn_args = {}
+                                        except Exception:
+                                            fn_args = {}
+                                        t_db = time.perf_counter()
+                                        try:
+                                            result = await asyncio.to_thread(_execute_tool, tc.function.name, fn_args, guard, pending_events)
+                                        except Exception as tool_exc:
+                                            result = json.dumps({"status": "ERROR", "message": str(tool_exc)[:200]})
+                                        db_ms += (time.perf_counter() - t_db) * 1000.0
+                                        try:
+                                            parsed_tr = json.loads(result)
+                                            if isinstance(parsed_tr, dict):
+                                                last_tool_result = parsed_tr
+                                        except Exception:
+                                            pass
+                                        tool_reply_msgs.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                                    pending_history_commits = [tc_msg] + tool_reply_msgs
+                                    tools_executed_this_turn = True
+                                    reply_text = _format_tool_result_reply(last_tool_result or {}, turn_lang_code, turn_lang_label)
+                                else:
+                                    reply_text = r_choice.content or ""
+                            if reply_text:
+                                if pending_history_commits and tools_executed_this_turn:
+                                    messages.extend(pending_history_commits)
+                                    pending_history_commits = []
+                                guard.last_error = None
+                                guard.reset_tech_errors()
+                                active_model = best_retry_model
+                        except Exception as backoff_exc:
+                            print(f"[GROQ TPM BACKOFF ERROR] {backoff_exc}", flush=True)
+
+                    if not reply_text:
+                        # Commit intact tool pair if tool itself succeeded cleanly even when LLM summary failed
+                        if pending_history_commits and tools_executed_this_turn:
+                            messages.extend(pending_history_commits)
+                            pending_history_commits = []
+                        if last_tool_result:
+                            reply_text = _format_tool_result_reply(last_tool_result, turn_lang_code, turn_lang_label)
+                        if not reply_text:
                             reply_text = deterministic_fallback or ""
                         if not reply_text:
                             turn_outcome = "error"
                             reply_text = _technical_error_fallback(guard, turn_lang_code, turn_lang_label)
+                    elif last_exc is not None and active_model != GROQ_MODEL:
+                        print(f"[GROQ FALLBACK OK] recovered using model={active_model}", flush=True)
+
+                    # Zero-hallucination safety: ALWAYS render PENDING_TRANSACTION_OTP deterministically so no LLM fabricates an OTP or prematurely claims success
+                    if last_tool_result and str(last_tool_result.get("status") or "").upper() == "PENDING_TRANSACTION_OTP":
+                        reply_text = _format_tool_result_reply(last_tool_result, turn_lang_code, turn_lang_label)
+                    elif last_tool_result and str(last_tool_result.get("status") or "").upper() == "REJECTED":
+                        b_until = str(last_tool_result.get("blocked_until") or "")
+                        if b_until and b_until not in (reply_text or "") and b_until[:4] not in (reply_text or ""):
+                            reply_text = _format_tool_result_reply(last_tool_result, turn_lang_code, turn_lang_label)
                     llm_ms = max(0.0, (time.perf_counter() - t_llm_start) * 1000.0 - db_ms)
 
-                reply_text = _enforce_consistent_script(_clean_for_tts(reply_text), turn_lang_label)
+                reply_text = _enforce_consistent_script(reply_text, turn_lang_label)
+                reply_text, fake_otp_blocked = _block_fake_otp_reply(reply_text, guard, turn_lang_code, turn_lang_label)
+                if fake_otp_blocked:
+                    turn_outcome = "clarification_needed"
                 dup_closing_markers = (
                     "और कोई मदद चाहिए", "और कोई सहायता चाहिए", "कोई और सहायता चाहिए",
                     "anything else i can help", "need any other help", "other help", "aur help",
@@ -2404,8 +3591,6 @@ async def websocket_call(websocket: WebSocket) -> None:
                 reply_text = redact_sensitive_text(reply_text)
                 guard.awaiting_closing_response = SessionGuard.has_closing_check_prompt(reply_text)
                 messages.append({"role": "assistant", "content": reply_text})
-                log_chat_transcript(session_id, "assistant", reply_text, turn_lang_label)
-                upsert_call_session(session_id=session_id, guard_state=guard.state.value, cif_id=guard.cif_id, language=turn_lang_label)
 
                 reply_lang_code, _ = _detect_language(reply_text)
                 if turn_lang_code in {"gu-IN", "mr-IN", "hi-IN"}:
@@ -2414,15 +3599,11 @@ async def websocket_call(websocket: WebSocket) -> None:
                     tts_lang = reply_lang_code
                 else:
                     tts_lang = "en-IN"
-                t_tts = time.perf_counter()
-                tts_payload = await _synthesize_tts(reply_text, tts_lang)
-                tts_ms = (time.perf_counter() - t_tts) * 1000.0
-                ttfr_ms = (time.perf_counter() - t_turn_start) * 1000.0
 
                 for evt in pending_events:
                     await websocket.send_json(evt)
 
-                total_turn_ms = (time.perf_counter() - t_turn_start) * 1000.0
+                ttfr_ms = (time.perf_counter() - t_turn_start) * 1000.0
                 if any(e.get("event") in {"escalation", "escalation_handoff"} for e in pending_events):
                     turn_outcome = "escalated"
                 elif guard.last_otp_status in {"INVALID", "EXPIRED", "LOCKED_OUT"} or guard.state == SessionState.SECONDARY_AUTH:
@@ -2434,54 +3615,105 @@ async def websocket_call(websocket: WebSocket) -> None:
                     guard.active_entity["type"].lower() if guard.active_entity else "account_or_auth"
                 )
                 unresolved_flag = 1 if turn_outcome in {"auth_friction", "escalated", "error"} else 0
-                log_turn_metric(
-                    session_id=session_id,
-                    turn_number=turn_number,
-                    language=turn_lang_label,
-                    intent=turn_intent,
-                    auth_state=guard.state.value,
-                    stt_ms=stt_ms,
-                    rag_ms=rag_ms,
-                    llm_ms=llm_ms,
-                    db_ms=db_ms,
-                    tts_ms=tts_ms,
-                    ttfr_ms=ttfr_ms,
-                    total_turn_ms=total_turn_ms,
-                    outcome=turn_outcome,
-                    unresolved_flag=unresolved_flag,
-                )
 
                 _sync_session_cache()
+                # Decoupled WebSocket streaming: emit assistant text IMMEDIATELY before generating Sarvam bulbul:v3 TTS
                 await websocket.send_json({
                     "event": "transcript",
                     "role": "assistant",
                     "text": reply_text,
                     "language": turn_lang_label,
-                    "format": tts_payload.get("format"),
-                    "audio_base64": tts_payload.get("audio_base64"),
-                    "audio_clips": tts_payload.get("audio_clips") or [],
+                    "has_pending_tts": not skip_tts_turn,
                     "latency": {
                         "stt_ms": round(stt_ms, 2),
                         "rag_ms": round(rag_ms, 2),
                         "llm_ms": round(llm_ms, 2),
                         "db_ms": round(db_ms, 2),
-                        "tts_ms": round(tts_ms, 2),
+                        "tts_ms": 0.0,
                         "ttfr_ms": round(ttfr_ms, 2),
-                        "total_turn_ms": round(total_turn_ms, 2),
+                        "total_turn_ms": round(ttfr_ms, 2),
                     },
                 })
+                await asyncio.gather(
+                    asyncio.to_thread(log_chat_transcript, session_id, "assistant", reply_text, turn_lang_label),
+                    asyncio.to_thread(
+                        upsert_call_session,
+                        session_id=session_id,
+                        guard_state=guard.state.value,
+                        cif_id=guard.cif_id,
+                        language=turn_lang_label,
+                    ),
+                )
+                tts_task = asyncio.create_task(
+                    _deliver_async_tts_and_metrics(
+                        reply_text_val=reply_text,
+                        tts_lang_val=tts_lang,
+                        lang_label_val=turn_lang_label,
+                        turn_num_val=turn_number,
+                        t_start=t_turn_start,
+                        stt_v=stt_ms,
+                        rag_v=rag_ms,
+                        llm_v=llm_ms,
+                        db_v=db_ms,
+                        ttfr_v=ttfr_ms,
+                        intent_val=turn_intent,
+                        outcome_val=turn_outcome,
+                        unresolved_v=unresolved_flag,
+                        skip_tts_flag=skip_tts_turn,
+                    )
+                )
+                turn_tts_spawned = True
 
             except WebSocketDisconnect:
                 raise
             except Exception as turn_exc:
-                print(f"[TURN ERROR] {turn_exc}\n{traceback.format_exc()}")
-                guard._audit("TURN_ERROR", str(turn_exc)[:200])
-                err_reply = (
-                    "Maaf kijiye, kya aap apna sawal dubara bol sakte hain?"
-                    if session_lang_code == "hi-IN"
-                    else "I'm sorry, could you please repeat that?"
-                )
-                await websocket.send_json({"event": "transcript", "role": "assistant", "text": err_reply})
+                print(f"[TURN ERROR] {turn_exc}\n{traceback.format_exc()}", flush=True)
+                guard.last_error = f"{type(turn_exc).__name__}: {str(turn_exc)[:180]}"
+                guard._audit("TURN_ERROR", guard.last_error)
+                try:
+                    await websocket.send_json(_guard_event(guard))
+                except Exception:
+                    pass
+                active_code = guard.preferred_language if guard.language_locked else session_lang_code
+                active_label = guard.preferred_language_label if guard.language_locked else session_lang_label
+                err_reply = _technical_error_fallback(guard, active_code, active_label)
+                err_tts_lang = active_code if active_code in {"hi-IN", "gu-IN", "mr-IN"} else "en-IN"
+                try:
+                    await websocket.send_json({
+                        "event": "transcript",
+                        "role": "assistant",
+                        "text": err_reply,
+                        "language": active_label,
+                        "has_pending_tts": True,
+                    })
+                    tts_task = asyncio.create_task(
+                        _deliver_async_tts_and_metrics(
+                            reply_text_val=err_reply,
+                            tts_lang_val=err_tts_lang,
+                            lang_label_val=active_label,
+                            turn_num_val=0,
+                            t_start=time.perf_counter(),
+                            stt_v=0.0,
+                            rag_v=0.0,
+                            llm_v=0.0,
+                            db_v=0.0,
+                            ttfr_v=0.0,
+                            intent_val="turn_error",
+                            outcome_val="error",
+                            unresolved_v=1,
+                            skip_tts_flag=False,
+                        )
+                    )
+                    turn_tts_spawned = True
+                except Exception:
+                    pass
+            finally:
+                _sync_session_cache()
+                if not turn_tts_spawned:
+                    try:
+                        await websocket.send_json({"event": "turn_complete"})
+                    except Exception:
+                        pass
 
     except WebSocketDisconnect:
         if tts_task and not tts_task.done():

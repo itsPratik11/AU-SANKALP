@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from backend.database import DB_PATH, ensure_runtime_tables, get_db_connection
+from backend.database import (
+    DB_PATH,
+    ensure_runtime_tables,
+    get_db_connection,
+    seed_core_banking_from_customer_master,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RAW_XLSX_PATH = BASE_DIR / "data" / "raw" / "Inbound_Voice_Agent_Dummy_Data.xlsx"
@@ -135,6 +140,7 @@ def load_database() -> None:
         df_mapping.to_sql("acct_debit_card_mapping", conn, if_exists="replace", index=False)
         _upsert_trial_customer(conn)
         ensure_runtime_tables(conn)
+        seed_core_banking_from_customer_master(conn, force_reset=True)
 
         cust_count = conn.execute("SELECT COUNT(*) FROM customer_master").fetchone()[0]
         txn_count = conn.execute("SELECT COUNT(*) FROM last_5_transactions").fetchone()[0]

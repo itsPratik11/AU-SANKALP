@@ -65,6 +65,8 @@ export default function App() {
   const [guardPayload, setGuardPayload] = useState({
     cif_id: null,
     pending_action: null,
+    pending_tx_action: null,
+    last_error: null,
     proactive_advisory_hints: [],
   });
   const [latencyMs, setLatencyMs] = useState(null);
@@ -99,6 +101,9 @@ export default function App() {
   const bargeInFramesRef = useRef(0);
   const bargeInStartTimeRef = useRef(0);
   const ttsQueueTokenRef = useRef(0);
+  const audioClipQueueRef = useRef([]);
+  const isDrainingQueueRef = useRef(false);
+  const streamingClipsExpectedRef = useRef(false);
   const guardStateRef = useRef('UNVERIFIED');
   const discardNextUtteranceRef = useRef(false);
   const recognitionRef = useRef(null);
@@ -112,6 +117,9 @@ export default function App() {
   const pendingCallEndReasonRef = useRef('call_ended');
   const pendingCallEndTimerRef = useRef(null);
   const deliberateEndRef = useRef(false);
+  const isBackendProcessingRef = useRef(false);
+  const ttsPendingRef = useRef(false);
+  const handoffOccurredRef = useRef(false);
   const chatEndRef = useRef(null);
 
   const ensureSessionToken = async (forceNew = false) => {
@@ -205,8 +213,11 @@ export default function App() {
     if (
       !callActiveRef.current ||
       isTtsPlayingRef.current ||
+      ttsPendingRef.current ||
       speechActiveRef.current ||
-      pendingCallEndRef.current
+      pendingCallEndRef.current ||
+      isBackendProcessingRef.current ||
+      handoffOccurredRef.current
     ) {
       return;
     }
@@ -217,7 +228,9 @@ export default function App() {
           !callActiveRef.current ||
           isTtsPlayingRef.current ||
           speechActiveRef.current ||
-          pendingCallEndRef.current
+          pendingCallEndRef.current ||
+          isBackendProcessingRef.current ||
+          handoffOccurredRef.current
         ) {
           return;
         }
@@ -225,14 +238,16 @@ export default function App() {
           inactivityStageRef.current = 1;
           wsRef.current.send(JSON.stringify({ type: 'inactivity_checkin' }));
         }
-      }, 15000);
+      }, 35000);
     } else if (stage === 1) {
       inactivityTimerRef.current = setTimeout(() => {
         if (
           !callActiveRef.current ||
           isTtsPlayingRef.current ||
           speechActiveRef.current ||
-          pendingCallEndRef.current
+          pendingCallEndRef.current ||
+          isBackendProcessingRef.current ||
+          handoffOccurredRef.current
         ) {
           return;
         }
@@ -240,7 +255,7 @@ export default function App() {
           inactivityStageRef.current = 2;
           wsRef.current.send(JSON.stringify({ type: 'inactivity_timeout' }));
         }
-      }, 12000);
+      }, 15000);
     }
   };
 
@@ -260,6 +275,9 @@ export default function App() {
 
   const stopTtsPlayback = () => {
     ttsQueueTokenRef.current += 1;
+    audioClipQueueRef.current = [];
+    isDrainingQueueRef.current = false;
+    streamingClipsExpectedRef.current = false;
     isTtsPlayingRef.current = false;
     if (playbackSourceRef.current) {
       try {
@@ -330,68 +348,103 @@ export default function App() {
     }
   };
 
-  const playWavQueue = async (clips) => {
-    stopTtsPlayback();
-    if (!clips || clips.length === 0) return;
+  const playWavClipOnce = (clip) =>
+    new Promise((resolve) => {
+      const queueToken = ttsQueueTokenRef.current;
+      const binary = atob(clip);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const ctx = playbackCtxRef.current;
+      if (ctx && ctx.state !== 'closed') {
+        ctx.resume().catch(() => {});
+        ctx
+          .decodeAudioData(bytes.buffer.slice(0))
+          .then((audioBuffer) => {
+            if (!isTtsPlayingRef.current || ttsQueueTokenRef.current !== queueToken) {
+              resolve();
+              return;
+            }
+            const source = ctx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(ctx.destination);
+            source.onended = () => {
+              if (playbackSourceRef.current === source) playbackSourceRef.current = null;
+              resolve();
+            };
+            playbackSourceRef.current = source;
+            source.start(0);
+          })
+          .catch(() => resolve());
+      } else {
+        const blob = new Blob([bytes], { type: 'audio/wav' });
+        const url = URL.createObjectURL(blob);
+        const audio = audioRef.current || new Audio();
+        audio.src = url;
+        audio.onended = () => {
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        audio.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        audioRef.current = audio;
+        audio.play().catch(() => resolve());
+      }
+    });
+
+  const drainAudioClipQueue = async () => {
+    if (isDrainingQueueRef.current) return;
+    isDrainingQueueRef.current = true;
     const queueToken = ttsQueueTokenRef.current;
     isTtsPlayingRef.current = true;
     try {
-      for (const clip of clips) {
-        if (!isTtsPlayingRef.current || ttsQueueTokenRef.current !== queueToken) break;
-        await new Promise((resolve) => {
-          const binary = atob(clip);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i += 1) {
-            bytes[i] = binary.charCodeAt(i);
-          }
-          const ctx = playbackCtxRef.current;
-          if (ctx && ctx.state !== 'closed') {
-            ctx.resume().catch(() => {});
-            ctx
-              .decodeAudioData(bytes.buffer.slice(0))
-              .then((audioBuffer) => {
-                if (!isTtsPlayingRef.current || ttsQueueTokenRef.current !== queueToken) {
-                  resolve();
-                  return;
-                }
-                const source = ctx.createBufferSource();
-                source.buffer = audioBuffer;
-                source.connect(ctx.destination);
-                source.onended = () => {
-                  if (playbackSourceRef.current === source) playbackSourceRef.current = null;
-                  resolve();
-                };
-                playbackSourceRef.current = source;
-                source.start(0);
-              })
-              .catch(() => resolve());
-          } else {
-            const blob = new Blob([bytes], { type: 'audio/wav' });
-            const url = URL.createObjectURL(blob);
-            const audio = audioRef.current || new Audio();
-            audio.src = url;
-            audio.onended = () => {
-              URL.revokeObjectURL(url);
-              resolve();
-            };
-            audio.onerror = () => {
-              URL.revokeObjectURL(url);
-              resolve();
-            };
-            audioRef.current = audio;
-            audio.play().catch(() => resolve());
-          }
-        });
+      while (
+        audioClipQueueRef.current.length > 0 &&
+        isTtsPlayingRef.current &&
+        ttsQueueTokenRef.current === queueToken
+      ) {
+        const nextClip = audioClipQueueRef.current.shift();
+        if (nextClip) {
+          await playWavClipOnce(nextClip);
+        }
       }
     } finally {
-      if (isTtsPlayingRef.current) {
-        handleTtsPlaybackFinished();
+      isDrainingQueueRef.current = false;
+      if (ttsQueueTokenRef.current === queueToken && !streamingClipsExpectedRef.current && audioClipQueueRef.current.length === 0) {
+        if (isTtsPlayingRef.current) {
+          handleTtsPlaybackFinished();
+        }
       }
     }
   };
 
+  const playWavQueue = async (clips) => {
+    stopTtsPlayback();
+    if (!clips || clips.length === 0) return;
+    audioClipQueueRef.current.push(...clips);
+    drainAudioClipQueue();
+  };
+
   const playTtsPayload = (data) => {
     clearInactivityTimer();
+    if (data.is_stream_chunk && (data.chunk_index || 0) > 0 && data.format === 'wav' && data.audio_base64) {
+      streamingClipsExpectedRef.current = !data.is_last_chunk;
+      audioClipQueueRef.current.push(data.audio_base64);
+      if (!isDrainingQueueRef.current) {
+        drainAudioClipQueue();
+      }
+      return;
+    }
+    if (data.is_stream_chunk && (data.chunk_index || 0) === 0 && data.format === 'wav' && data.audio_base64) {
+      stopTtsPlayback();
+      streamingClipsExpectedRef.current = !data.is_last_chunk;
+      audioClipQueueRef.current.push(data.audio_base64);
+      drainAudioClipQueue();
+      return;
+    }
     if (data.format === 'wav' && data.audio_clips && data.audio_clips.length > 0) {
       playWavQueue(data.audio_clips);
     } else if (data.format === 'wav' && data.audio_base64) {
@@ -420,6 +473,7 @@ export default function App() {
   };
 
   const stopPlaybackAndBargeIn = () => {
+    ttsPendingRef.current = false;
     stopTtsPlayback();
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'barge_in' }));
@@ -486,6 +540,8 @@ export default function App() {
 
   const sendAudioUtterance = (base64, mimeType) => {
     if (!base64 || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    clearInactivityTimer();
+    isBackendProcessingRef.current = true;
     sendTimeRef.current = performance.now();
     wsRef.current.send(
       JSON.stringify({ type: 'audio', audio_base64: base64, mime_type: mimeType })
@@ -781,6 +837,16 @@ export default function App() {
       if (data.event === 'pong') {
         return;
       }
+      if (data.event === 'turn_complete') {
+        isBackendProcessingRef.current = false;
+        ttsPendingRef.current = false;
+        streamingClipsExpectedRef.current = false;
+        fetchReportSummary();
+        if (!isTtsPlayingRef.current && !isDrainingQueueRef.current && !handoffOccurredRef.current) {
+          scheduleInactivityTimer();
+        }
+        return;
+      }
       if (data.event === 'transcript') {
         if (data.role === 'user') {
           setLiveInterimText('');
@@ -788,13 +854,19 @@ export default function App() {
           inactivityStageRef.current = 0;
         }
         if (data.role === 'assistant') {
+          isBackendProcessingRef.current = false;
+          if (data.has_pending_tts) {
+            ttsPendingRef.current = true;
+          }
           if (sendTimeRef.current) {
             setLatencyMs(Math.round(performance.now() - sendTimeRef.current));
             sendTimeRef.current = null;
           }
           if (data.latency) {
             setTurnLatency(data.latency);
-            fetchReportSummary();
+            if (!data.has_pending_tts) {
+              fetchReportSummary();
+            }
           }
         }
         setLanguage(data.language || detectLanguage(data.text || ''));
@@ -803,6 +875,7 @@ export default function App() {
           { role: data.role, text: data.text, time: nowTime() },
         ]);
         if (data.role === 'assistant' && (data.audio_base64 || (data.audio_clips && data.audio_clips.length > 0) || data.format === 'fallback_text')) {
+          ttsPendingRef.current = false;
           playTtsPayload(data);
         }
       } else if (data.type === 'call_ended' || data.event === 'call_ended') {
@@ -833,6 +906,8 @@ export default function App() {
           cif_id: data.cif_id,
           active_otp: data.active_otp || null,
           pending_action: data.pending_action,
+          pending_tx_action: data.pending_tx_action || null,
+          last_error: data.last_error || null,
           proactive_advisory_hints: data.proactive_advisory_hints || [],
         });
         fetchAuditLogs();
@@ -840,6 +915,9 @@ export default function App() {
         fetchCustomers();
         fetchAuditLogs();
       } else if (data.event === 'escalation_handoff') {
+        handoffOccurredRef.current = true;
+        inactivityStageRef.current = 99;
+        clearInactivityTimer();
         const handoff = {
           department: data.department,
           ticket_id: data.ticket_id,
@@ -855,10 +933,17 @@ export default function App() {
         setInspectorTab('handoff');
         setShowInspector(true);
       } else if (data.event === 'escalation') {
+        handoffOccurredRef.current = true;
+        inactivityStageRef.current = 99;
+        clearInactivityTimer();
         setHandoffTicket((prev) => ({ ...(prev || {}), ...data.ticket }));
         setInspectorTab('handoff');
         setShowInspector(true);
       } else if (data.event === 'tts_audio') {
+        ttsPendingRef.current = false;
+        if (data.latency) {
+          setTurnLatency(data.latency);
+        }
         playTtsPayload(data);
       }
     };
@@ -891,6 +976,9 @@ export default function App() {
     clearInactivityTimer();
     deliberateEndRef.current = false;
     pendingCallEndRef.current = false;
+    isBackendProcessingRef.current = false;
+    ttsPendingRef.current = false;
+    handoffOccurredRef.current = false;
     if (pendingCallEndTimerRef.current) {
       clearTimeout(pendingCallEndTimerRef.current);
       pendingCallEndTimerRef.current = null;
@@ -933,6 +1021,9 @@ export default function App() {
       pendingCallEndTimerRef.current = null;
     }
     inactivityStageRef.current = 0;
+    isBackendProcessingRef.current = false;
+    ttsPendingRef.current = false;
+    handoffOccurredRef.current = false;
     sessionIdRef.current = null;
     clearInactivityTimer();
     if (heartbeatRef.current) {
@@ -971,6 +1062,7 @@ export default function App() {
     if (!trimmed || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     clearInactivityTimer();
     inactivityStageRef.current = 0;
+    isBackendProcessingRef.current = true;
     stopPlaybackAndBargeIn();
     sendTimeRef.current = performance.now();
     wsRef.current.send(JSON.stringify({ type: 'text', text: trimmed }));
@@ -1175,7 +1267,11 @@ export default function App() {
                   <input
                     type="text"
                     value={inlineInput}
-                    onChange={(e) => setInlineInput(e.target.value)}
+                    onChange={(e) => {
+                      setInlineInput(e.target.value);
+                      inactivityStageRef.current = 0;
+                      scheduleInactivityTimer();
+                    }}
                     placeholder="e.g. 7107420369 or CIF100001"
                     className="flex-1 rounded-xl border border-[#5A2D82]/40 bg-[#FAF9FC] px-3 py-1.5 text-xs text-[#3D1D5C] focus:outline-none focus:border-[#5A2D82]"
                   />
@@ -1202,7 +1298,11 @@ export default function App() {
                   <input
                     type="text"
                     value={inlineInput}
-                    onChange={(e) => setInlineInput(e.target.value)}
+                    onChange={(e) => {
+                      setInlineInput(e.target.value);
+                      inactivityStageRef.current = 0;
+                      scheduleInactivityTimer();
+                    }}
                     placeholder="Enter OTP..."
                     className="flex-1 rounded-xl border border-[#5A2D82]/40 bg-white px-3 py-1.5 text-xs text-[#3D1D5C] focus:outline-none focus:border-[#5A2D82]"
                   />
@@ -1288,7 +1388,11 @@ export default function App() {
             <input
               type="text"
               value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
+              onChange={(e) => {
+                setInputText(e.target.value);
+                inactivityStageRef.current = 0;
+                scheduleInactivityTimer();
+              }}
               placeholder={
                 !callActive
                   ? 'Click Start Call to begin...'
@@ -1462,6 +1566,16 @@ export default function App() {
                           Pending: {guardPayload.pending_action.action_type} (
                           {guardPayload.pending_action.target})
                         </span>
+                      )}
+                      {guardPayload.pending_tx_action && (
+                        <span className="rounded-full bg-indigo-50 border border-indigo-200 px-3 py-1 text-[11px] font-medium text-indigo-800">
+                          TX OTP Pending: {guardPayload.pending_tx_action}
+                        </span>
+                      )}
+                      {guardPayload.last_error && (
+                        <div className="w-full rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[11px] text-rose-700 font-mono break-all">
+                          Last Error: {guardPayload.last_error}
+                        </div>
                       )}
                     </div>
                   </div>

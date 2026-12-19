@@ -113,7 +113,7 @@ class HybridKBRetriever:
             return
 
         for path in sorted(self.kb_dir.glob("*.json")):
-            if path.name == "kb_index.json":
+            if path.name in {"kb_index.json", "fd_rates_structured.json"}:
                 continue
             doc = json.loads(path.read_text(encoding="utf-8"))
             source_file = doc.get("source_file", path.name)

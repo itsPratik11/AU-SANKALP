@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from backend.database import DB_PATH, ensure_runtime_tables, get_db_connection, seed_core_banking_from_customer_master
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 RAW_XLSX_PATH = BASE_DIR / "data" / "raw" / "AU_Bank_Mock_Data.xlsx"
 KB_RATES_PATH = BASE_DIR / "data" / "kb_clean" / "rates_and_products.json"
@@ -168,6 +170,12 @@ def generate_mock_data() -> tuple[pd.DataFrame, pd.DataFrame]:
         "ECOM_Status": "DISABLED",
         "POS_Status": "ENABLED",
         "ATM_Status": "ENABLED",
+        "Intl_Status": "DISABLED",
+        "Daily_Limit": 100000.0,
+        "Account_Status": "ACTIVE",
+        "Block_Reason": None,
+        "Blocked_Until": None,
+        "Self_Unblock_Allowed": True,
         "Credit_Card_Last4": "8834",
         "Credit_Card_Type": "AU Vetta",
         "Credit_Card_Outstanding": 18450.0,
@@ -265,6 +273,12 @@ def generate_mock_data() -> tuple[pd.DataFrame, pd.DataFrame]:
             "ECOM_Status": ecom_status,
             "POS_Status": pos_status,
             "ATM_Status": atm_status,
+            "Intl_Status": "DISABLED",
+            "Daily_Limit": 100000.0,
+            "Account_Status": "ACTIVE",
+            "Block_Reason": None,
+            "Blocked_Until": None,
+            "Self_Unblock_Allowed": True,
             "Credit_Card_Last4": cc_last4,
             "Credit_Card_Type": cc_type,
             "Credit_Card_Outstanding": cc_out,
@@ -298,6 +312,11 @@ def main() -> None:
 
     rates = build_rates_and_products()
     KB_RATES_PATH.write_text(json.dumps(rates, indent=2), encoding="utf-8")
+
+    if DB_PATH.exists():
+        with get_db_connection(DB_PATH) as conn:
+            ensure_runtime_tables(conn)
+            seed_core_banking_from_customer_master(conn, force_reset=False)
 
     print(f"Generated {RAW_XLSX_PATH} ({len(df_customers)} customers, {len(df_txns)} transactions)")
     print(f"Generated {KB_RATES_PATH}")
