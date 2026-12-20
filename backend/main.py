@@ -514,9 +514,15 @@ TOOLS = [
 VALID_TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
 
 app = FastAPI(title="AU Sankalp Voice & Chat Banking API")
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
