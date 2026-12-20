@@ -18,8 +18,8 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 
-const WS_URL = 'ws://localhost:8000/ws/call';
-const API_BASE = 'http://localhost:8000';
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '');
+const WS_URL = `${(import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:8000').replace(/\/$/, '')}/ws/call`;
 
 const GUARD_STEPS = [
   'UNVERIFIED',
@@ -192,7 +192,7 @@ export default function App() {
           playbackCtxRef.current = new AudioCtx();
         }
         if (playbackCtxRef.current.state === 'suspended') {
-          playbackCtxRef.current.resume().catch(() => {});
+          playbackCtxRef.current.resume().catch(() => { });
         }
       }
       const audio = audioRef.current || new Audio();
@@ -361,7 +361,7 @@ export default function App() {
       }
       const ctx = playbackCtxRef.current;
       if (ctx && ctx.state !== 'closed') {
-        ctx.resume().catch(() => {});
+        ctx.resume().catch(() => { });
         ctx
           .decodeAudioData(bytes.buffer.slice(0))
           .then((audioBuffer) => {
@@ -575,7 +575,7 @@ export default function App() {
     bargeInFramesRef.current = 0;
     setIsRecording(false);
     if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current.close().catch(() => { });
       audioCtxRef.current = null;
     }
     if (mediaStreamRef.current) {
@@ -675,7 +675,7 @@ export default function App() {
 
       const ctx = new AudioCtx();
       if (ctx.state === 'suspended') {
-        await ctx.resume().catch(() => {});
+        await ctx.resume().catch(() => { });
       }
       audioCtxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
@@ -1040,7 +1040,7 @@ export default function App() {
     }
     stopPlaybackAndBargeIn();
     if (playbackCtxRef.current) {
-      playbackCtxRef.current.close().catch(() => {});
+      playbackCtxRef.current.close().catch(() => { });
       playbackCtxRef.current = null;
     }
     isMutedRef.current = false;
@@ -1133,9 +1133,8 @@ export default function App() {
         <div className="flex items-center gap-2.5">
           <span className="inline-flex items-center gap-2 rounded-full bg-[#F58220]/20 border border-[#F58220]/50 px-3 py-1 text-xs font-medium text-[#FFD9B3]">
             <span
-              className={`h-2 w-2 rounded-full ${
-                callActive ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)] animate-pulse' : 'bg-white/40'
-              }`}
+              className={`h-2 w-2 rounded-full ${callActive ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)] animate-pulse' : 'bg-white/40'
+                }`}
             />
             {language}
           </span>
@@ -1161,9 +1160,8 @@ export default function App() {
       <div className="flex-1 flex overflow-hidden">
         {/* MAIN STAGE: Clean AURO Voice & Chat Interface (~62% when inspector open) */}
         <section
-          className={`flex flex-col bg-[#FAF9FC] transition-all duration-200 ${
-            showInspector ? 'w-full lg:w-[62%]' : 'w-full'
-          }`}
+          className={`flex flex-col bg-[#FAF9FC] transition-all duration-200 ${showInspector ? 'w-full lg:w-[62%]' : 'w-full'
+            }`}
         >
           {/* Mic Error Banner */}
           {micError && (
@@ -1243,11 +1241,10 @@ export default function App() {
                       </div>
                     )}
                     <div
-                      className={`max-w-[78%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm ${
-                        t.role === 'user'
+                      className={`max-w-[78%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm ${t.role === 'user'
                           ? 'bg-[#EDE7F6] text-[#3D1D5C] rounded-br-sm'
                           : 'bg-[#FFF4E6] text-[#3D1D5C] border border-[#F58220]/20 rounded-bl-sm'
-                      }`}
+                        }`}
                     >
                       <p>{t.text}</p>
                       <span className="block text-[10px] text-[#7A6591] mt-1 text-right">
@@ -1446,13 +1443,12 @@ export default function App() {
               type="button"
               onClick={toggleMute}
               disabled={!callActive}
-              className={`h-10 px-3.5 rounded-full font-semibold text-xs inline-flex items-center gap-1.5 transition shrink-0 border ${
-                !callActive
+              className={`h-10 px-3.5 rounded-full font-semibold text-xs inline-flex items-center gap-1.5 transition shrink-0 border ${!callActive
                   ? 'bg-[#FAF9FC] text-[#8E7AA3] border-[#E5DFF0] opacity-40 cursor-not-allowed'
                   : isMuted
                     ? 'bg-rose-50 text-rose-600 border-rose-300 hover:bg-rose-100'
                     : 'bg-[#FFF4E6] text-[#5A2D82] border-[#F58220]/40 hover:bg-[#FFE8CC]'
-              }`}
+                }`}
               title={isMuted ? 'Click to Unmute' : 'Click to Mute'}
             >
               {isMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
@@ -1478,31 +1474,28 @@ export default function App() {
             <div className="px-4 pt-3 border-b border-[#E5DFF0] flex gap-2">
               <button
                 onClick={() => setInspectorTab('security')}
-                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${
-                  inspectorTab === 'security'
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${inspectorTab === 'security'
                     ? 'border-[#5A2D82] text-[#5A2D82] bg-[#FAF9FC]'
                     : 'border-transparent text-[#7A6591] hover:text-[#3D1D5C]'
-                }`}
+                  }`}
               >
                 <ShieldCheck className="h-3.5 w-3.5" /> Security &amp; Advice
               </button>
               <button
                 onClick={() => setInspectorTab('banking')}
-                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${
-                  inspectorTab === 'banking'
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${inspectorTab === 'banking'
                     ? 'border-[#5A2D82] text-[#5A2D82] bg-[#FAF9FC]'
                     : 'border-transparent text-[#7A6591] hover:text-[#3D1D5C]'
-                }`}
+                  }`}
               >
                 <Users className="h-3.5 w-3.5" /> Core Banking
               </button>
               <button
                 onClick={() => setInspectorTab('handoff')}
-                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${
-                  inspectorTab === 'handoff'
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${inspectorTab === 'handoff'
                     ? 'border-[#5A2D82] text-[#5A2D82] bg-[#FAF9FC]'
                     : 'border-transparent text-[#7A6591] hover:text-[#3D1D5C]'
-                }`}
+                  }`}
               >
                 <FileText className="h-3.5 w-3.5" /> Handoff &amp; Audit
                 {handoffTicket && <span className="h-2 w-2 rounded-full bg-rose-500" />}
@@ -1512,11 +1505,10 @@ export default function App() {
                   setInspectorTab('reports');
                   fetchReportSummary();
                 }}
-                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${
-                  inspectorTab === 'reports'
+                className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 inline-flex items-center gap-1.5 transition ${inspectorTab === 'reports'
                     ? 'border-[#5A2D82] text-[#5A2D82] bg-[#FAF9FC]'
                     : 'border-transparent text-[#7A6591] hover:text-[#3D1D5C]'
-                }`}
+                  }`}
               >
                 <Clock className="h-3.5 w-3.5" /> Reporting &amp; Audit
               </button>
@@ -1543,11 +1535,10 @@ export default function App() {
                         return (
                           <span
                             key={step}
-                            className={`rounded-full px-2.5 py-1 text-[10px] font-semibold border transition ${
-                              active
+                            className={`rounded-full px-2.5 py-1 text-[10px] font-semibold border transition ${active
                                 ? 'bg-[#5A2D82] text-white border-[#5A2D82]'
                                 : 'bg-[#FAF9FC] text-[#8E7AA3] border-[#E5DFF0]'
-                            }`}
+                              }`}
                           >
                             {step}
                           </span>
@@ -1647,11 +1638,10 @@ export default function App() {
                           Card {c.debit_card}
                         </span>
                         <span
-                          className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                            String(c.ecom_status || '').toUpperCase() === 'ENABLED'
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${String(c.ecom_status || '').toUpperCase() === 'ENABLED'
                               ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                               : 'bg-rose-50 text-rose-700 border border-rose-200'
-                          }`}
+                            }`}
                         >
                           ECOM: {c.ecom_status}
                         </span>
@@ -1845,11 +1835,10 @@ export default function App() {
                             : undefined
                         }
                         download={activeSessionId ? `audit_${activeSessionId}.json` : undefined}
-                        className={`flex-1 text-center rounded-full py-2 text-xs font-semibold transition ${
-                          activeSessionId
+                        className={`flex-1 text-center rounded-full py-2 text-xs font-semibold transition ${activeSessionId
                             ? 'bg-[#5A2D82] hover:bg-[#49226B] text-white'
                             : 'bg-[#FAF9FC] text-[#8E7AA3] border border-[#E5DFF0] pointer-events-none opacity-50'
-                        }`}
+                          }`}
                       >
                         Download JSON
                       </a>
@@ -1860,11 +1849,10 @@ export default function App() {
                             : undefined
                         }
                         download={activeSessionId ? `audit_${activeSessionId}.csv` : undefined}
-                        className={`flex-1 text-center rounded-full py-2 text-xs font-semibold border transition ${
-                          activeSessionId
+                        className={`flex-1 text-center rounded-full py-2 text-xs font-semibold border transition ${activeSessionId
                             ? 'border-[#5A2D82] text-[#5A2D82] hover:bg-[#EDE7F6]'
                             : 'border-[#E5DFF0] text-[#8E7AA3] pointer-events-none opacity-50'
-                        }`}
+                          }`}
                       >
                         Download CSV
                       </a>
