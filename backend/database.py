@@ -660,7 +660,7 @@ def save_call_recording(
                 """,
                 (session_id, turn_index, mime_type, enc_path),
             )
-        conn.commit()
+            conn.commit()
 
 
     return file_path

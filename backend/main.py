@@ -1046,17 +1046,61 @@ async def _close_sarvam_http() -> None:
         _GROQ_ASYNC_CLIENT = None
 
 
-async def _transcribe_stt(audio_base64: str, mime_type: str = "audio/webm") -> tuple[str, str | None]:
-    """Transcribe audio asynchronously via persistent Sarvam AI STT (saaras:v4, mode='codemix')."""
-    client = _get_sarvam_async_client()
-    if client is None or not audio_base64:
-        return "", None
+def _is_wav_silent(audio_bytes: bytes, rms_threshold: float = 0.004) -> bool:
+    """Return True if a WAV payload decodes cleanly to near-silence."""
+    try:
+        import struct
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            sampwidth = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+            if not frames or sampwidth != 2:
+                return len(frames) == 0
+            count = len(frames) // 2
+            if count == 0:
+                return True
+            samples = struct.unpack(f"<{count}h", frames[: count * 2])
+            mean_sq = sum((s / 32768.0) ** 2 for s in samples) / count
+            return (mean_sq ** 0.5) < rms_threshold
+    except Exception:
+        return False
+
+
+def _validate_incoming_audio(audio_base64: str, mime_type: str = "audio/webm", min_bytes: int = 3072) -> tuple[bytes | None, str]:
+    """Decode and validate incoming audio bytes before invoking Sarvam STT."""
+    if not audio_base64 or not str(audio_base64).strip():
+        return None, "empty_base64"
     try:
         b64_payload = audio_base64.split(",", 1)[-1] if "," in audio_base64 else audio_base64
         audio_bytes = base64.b64decode(b64_payload)
-        if len(audio_bytes) == 0:
-            print("[SARVAM STT ERROR] Empty audio bytes received")
-            return "", None
+    except Exception:
+        return None, "invalid_base64"
+    if not audio_bytes:
+        return None, "empty_bytes"
+    if len(audio_bytes) < min_bytes:
+        return None, f"too_small:{len(audio_bytes)}"
+    if "wav" in (mime_type or "").lower() and _is_wav_silent(audio_bytes):
+        return None, "silent_wav"
+    return audio_bytes, "ok"
+
+
+async def _transcribe_stt(
+    audio_base64: str,
+    mime_type: str = "audio/webm",
+    guard: SessionGuard | None = None,
+    predecoded_bytes: bytes | None = None,
+) -> tuple[str, str | None]:
+    """Transcribe audio asynchronously via persistent Sarvam AI STT (saaras:v4, mode='codemix')."""
+    client = _get_sarvam_async_client()
+    if client is None:
+        return "", None
+    try:
+        if predecoded_bytes is not None:
+            audio_bytes = predecoded_bytes
+        else:
+            audio_bytes, reason = _validate_incoming_audio(audio_base64, mime_type)
+            if audio_bytes is None:
+                print(f"[SARVAM STT SKIP] reason={reason}", flush=True)
+                return "", None
 
         clean_mime = (mime_type or "audio/webm").split(";")[0].strip()
         ext = "wav" if "wav" in clean_mime else "webm"
@@ -1073,10 +1117,26 @@ async def _transcribe_stt(audio_base64: str, mime_type: str = "audio/webm") -> t
         )
         transcript = getattr(resp, "transcript", "") or (resp.get("transcript", "") if isinstance(resp, dict) else "")
         lang = getattr(resp, "language_code", None) or (resp.get("language_code") if isinstance(resp, dict) else None)
-        print(f"[SARVAM STT OK] bytes={len(audio_bytes)} lang={lang} transcript={transcript!r}")
-        return transcript, lang
+        print(f"[SARVAM STT OK] bytes={len(audio_bytes)} lang={lang} transcript={transcript!r}", flush=True)
+        return (transcript or "").strip(), lang
     except Exception as exc:
-        print(f"[SARVAM STT ERROR] {exc}")
+        status_code = getattr(exc, "status_code", None)
+        if status_code is None:
+            resp_obj = getattr(exc, "response", None)
+            status_code = getattr(resp_obj, "status_code", None)
+        err_msg = str(exc)
+        if status_code == 400 or "status_code: 400" in err_msg.lower() or "bad request" in err_msg.lower():
+            print(f"[SARVAM STT IGNORED 400] Empty/corrupt audio chunk ignored: {err_msg}", flush=True)
+            return "", None
+        if status_code in {402, 403, 429} or any(code in err_msg for code in ("402", "403", "429")):
+            msg = f"[SARVAM STT HTTP {status_code or 'ERR'}] {err_msg[:240]}"
+            print(msg, flush=True)
+            if guard is not None:
+                guard.last_error = msg
+            return "", None
+        print(f"[SARVAM STT ERROR] {err_msg}", flush=True)
+        if guard is not None:
+            guard.last_error = f"[SARVAM STT] {err_msg[:240]}"
         return "", None
 
 
@@ -2475,22 +2535,27 @@ async def websocket_call(websocket: WebSocket) -> None:
                 elif msg_type == "audio":
                     audio_b64 = raw.get("audio_base64", "")
                     audio_mime = raw.get("mime_type", "audio/webm")
-                    save_coro = None
-                    if audio_b64:
+                    raw_bytes, audio_reason = _validate_incoming_audio(audio_b64, audio_mime, min_bytes=3072)
+                    if raw_bytes is None:
+                        print(f"[AUDIO DROP] session={session_id} reason={audio_reason}", flush=True)
+                        continue
+                    audio_turn_index += 1
+
+                    async def _safe_save_recording() -> None:
                         try:
-                            b64_data = audio_b64.split(",", 1)[-1] if "," in audio_b64 else audio_b64
-                            raw_bytes = base64.b64decode(b64_data)
-                            if raw_bytes:
-                                audio_turn_index += 1
-                                save_coro = asyncio.to_thread(save_call_recording, session_id, audio_turn_index, raw_bytes, audio_mime)
+                            await asyncio.to_thread(save_call_recording, session_id, audio_turn_index, raw_bytes, audio_mime)
                         except Exception as rec_exc:
-                            print(f"[RECORDING SAVE WARN] {rec_exc}")
+                            print(f"[RECORDING SAVE WARN] {rec_exc}", flush=True)
+
                     t_stt = time.perf_counter()
-                    if save_coro is not None:
-                        _, (user_text, stt_lang) = await asyncio.gather(save_coro, _transcribe_stt(audio_b64, audio_mime))
-                    else:
-                        user_text, stt_lang = await _transcribe_stt(audio_b64, audio_mime)
+                    _, (user_text, stt_lang) = await asyncio.gather(
+                        _safe_save_recording(),
+                        _transcribe_stt(audio_b64, audio_mime, guard=guard, predecoded_bytes=raw_bytes),
+                    )
                     stt_ms = (time.perf_counter() - t_stt) * 1000.0
+                    if not (user_text or "").strip():
+                        # Silently ignore empty/400/error STT frames without firing _technical_error_fallback()
+                        continue
 
                 if msg_type == "text" and not user_text:
                     continue

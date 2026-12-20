@@ -5,10 +5,10 @@
   "passed_scenarios": 172,
   "accuracy_pct": 100.0,
   "guard_compliance_pct": 100.0,
-  "avg_rag_latency_ms": 5.67,
-  "max_rag_latency_ms": 7.32,
-  "avg_latency_ms": 91.231,
-  "p95_latency_ms": 120.295,
+  "avg_rag_latency_ms": 6.04,
+  "max_rag_latency_ms": 8.22,
+  "avg_latency_ms": 91.355,
+  "p95_latency_ms": 119.409,
   "language_breakdown": {
     "English": {
       "total": 90,

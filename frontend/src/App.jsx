@@ -87,6 +87,8 @@ export default function App() {
   const playbackCtxRef = useRef(null);
   const playbackSourceRef = useRef(null);
   const isTtsPlayingRef = useRef(false);
+  const ttsCooldownUntilRef = useRef(0);
+  const recorderStartTimeRef = useRef(0);
   const utteranceRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const mediaStreamRef = useRef(null);
@@ -261,6 +263,7 @@ export default function App() {
 
   const handleTtsPlaybackFinished = () => {
     isTtsPlayingRef.current = false;
+    ttsCooldownUntilRef.current = performance.now() + 400;
     if (pendingCallEndTimerRef.current) {
       clearTimeout(pendingCallEndTimerRef.current);
       pendingCallEndTimerRef.current = null;
@@ -508,7 +511,12 @@ export default function App() {
       recognitionResultOffsetRef.current = 0;
 
       rec.onresult = (event) => {
-        if (!callActiveRef.current || isMutedRef.current || isTtsPlayingRef.current) {
+        if (
+          !callActiveRef.current ||
+          isMutedRef.current ||
+          isTtsPlayingRef.current ||
+          performance.now() < ttsCooldownUntilRef.current
+        ) {
           recognitionResultOffsetRef.current = event.results.length;
           return;
         }
@@ -591,6 +599,7 @@ export default function App() {
     mediaRecorderRef.current = recorder;
     audioChunksRef.current = [];
     discardNextUtteranceRef.current = false;
+    recorderStartTimeRef.current = performance.now();
 
     recorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data);
@@ -601,13 +610,17 @@ export default function App() {
       discardNextUtteranceRef.current = false;
       const usedMime = recorder.mimeType || 'audio/webm';
       const blob = new Blob(audioChunksRef.current, { type: usedMime });
+      const durationMs = performance.now() - (recorderStartTimeRef.current || 0);
       audioChunksRef.current = [];
 
+      const inTtsGate = isTtsPlayingRef.current || performance.now() < ttsCooldownUntilRef.current;
       if (
         !shouldDiscard &&
+        !inTtsGate &&
         callActiveRef.current &&
         !isMutedRef.current &&
-        blob.size > 0 &&
+        blob.size >= 3072 &&
+        durationMs >= 400 &&
         wsRef.current &&
         wsRef.current.readyState === WebSocket.OPEN
       ) {
@@ -673,7 +686,7 @@ export default function App() {
       const timeBuf = new Float32Array(analyser.fftSize);
       const SILENCE_DURATION_MS = 1200;
       const MAX_UTTERANCE_MS = 12000;
-      const MIN_SPEECH_MS = 350;
+      const MIN_SPEECH_MS = 400;
       const CALIBRATION_MS = 300;
 
       let calibrated = false;
@@ -718,7 +731,9 @@ export default function App() {
         const rms = Math.sqrt(sumSq / timeBuf.length);
         setMicLevel(Math.min(100, Math.round(rms * 500)));
 
-        if (!calibrated && !isTtsPlayingRef.current) {
+        const inTtsOrCooldown = isTtsPlayingRef.current || now < ttsCooldownUntilRef.current;
+
+        if (!calibrated && !inTtsOrCooldown) {
           noiseSamples.push(rms);
           calibrationElapsedMs += dt;
           if (calibrationElapsedMs >= CALIBRATION_MS && noiseSamples.length >= 10) {
@@ -735,31 +750,18 @@ export default function App() {
           }
         }
 
-        if (isTtsPlayingRef.current) {
-          const isCriticalConfirmation = guardStateRef.current === 'AWAITING_CONFIRMATION';
-          if (isCriticalConfirmation) {
-            bargeInStartTimeRef.current = 0;
-            bargeInFramesRef.current = 0;
-          } else if (rms >= bargeInThreshold) {
-            if (!bargeInStartTimeRef.current) {
-              bargeInStartTimeRef.current = now;
+        if (inTtsOrCooldown) {
+          // Strictly gate mic capture during bot TTS playback + 400ms echo cooldown
+          bargeInStartTimeRef.current = 0;
+          bargeInFramesRef.current = 0;
+          setMicLevel(0);
+          if (speechActiveRef.current) {
+            speechActiveRef.current = false;
+            setIsRecording(false);
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+              discardNextUtteranceRef.current = true;
+              mediaRecorderRef.current.stop();
             }
-            bargeInFramesRef.current += 1;
-            if (now - bargeInStartTimeRef.current >= 200) {
-              bargeInStartTimeRef.current = 0;
-              bargeInFramesRef.current = 0;
-              stopPlaybackAndBargeIn();
-              clearInactivityTimer();
-              inactivityStageRef.current = 0;
-              speechActiveRef.current = true;
-              speechStartTimeRef.current = now;
-              lastSpeechTimeRef.current = now;
-              utterancePeakRms = rms;
-              startUtteranceRecorder(stream);
-            }
-          } else {
-            bargeInStartTimeRef.current = 0;
-            bargeInFramesRef.current = 0;
           }
         } else {
           bargeInStartTimeRef.current = 0;
