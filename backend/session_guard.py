@@ -631,6 +631,7 @@ class SessionGuard:
         self.preferred_language_label: str = "English"
         self.language_locked: bool = False
         self.pending_tx_action: dict[str, Any] | None = None
+        self.pending_fd: dict[str, Any] | None = None
         self.tx_otp_salt: str | None = None
         self.tx_otp_hash: str | None = None
         self.tx_otp_expires_at: float = 0.0
@@ -1611,7 +1612,33 @@ class SessionGuard:
         _, is_sr = compute_is_senior(cm["DOB"])
         return is_sr
 
-    def _stage_tx_otp(self, action_name: str, params: dict[str, Any], summary: str) -> dict[str, Any]:
+    def init_or_get_pending_fd(self) -> dict[str, Any]:
+        """Return the per-session draft dict for new FD booking, initializing empty slots if absent."""
+        if self.pending_fd is None:
+            self.pending_fd = {
+                "amount": None,
+                "tenure_days": None,
+                "tenure_months": None,
+                "rate_pct": None,
+                "matched_slab": None,
+                "source_account_id": None,
+                "source_account_label": None,
+                "suggested_account_id": None,
+                "suggested_account_label": None,
+            }
+        return self.pending_fd
+
+    def clear_pending_fd(self) -> None:
+        """Clear any in-progress new FD booking draft."""
+        self.pending_fd = None
+
+    def _stage_tx_otp(
+        self,
+        action_name: str,
+        params: dict[str, Any],
+        summary: str,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         tx_otp = "123456" if self.cif_id == "CIF9999" or True else f"{secrets.randbelow(900000) + 100000}"
         salt = secrets.token_hex(16)
         self.tx_otp_salt = salt
@@ -1619,18 +1646,25 @@ class SessionGuard:
         self.tx_otp_expires_at = time.time() + OTP_TTL_SECONDS
         self.tx_otp_attempts = 0
         self.pending_tx_action = {"action": action_name, "params": params, "summary": summary}
+        if meta:
+            self.pending_tx_action["meta"] = meta
         self._audit("TX_OTP_SENT", f"{action_name}: {summary}")
-        return {
+        payload: dict[str, Any] = {
             "status": "PENDING_TRANSACTION_OTP",
             "action": action_name,
             "summary": summary,
             "demo_otp": "123456",
             "message": f"To confirm {summary}, please share the 6-digit Transaction OTP sent to your registered mobile number.",
         }
+        if meta:
+            payload["meta"] = meta
+        return payload
 
     def initiate_banking_action(self, action_name: str, params: dict[str, Any]) -> dict[str, Any]:
         """Validate all Python-level banking rules and stage Step-Up Transaction OTP."""
         self.require_authenticated()
+        if action_name != "book_fixed_deposit":
+            self.clear_pending_fd()
         today_str = date.today().isoformat()
         with get_db_connection(self.db_path) as conn:
             self._ensure_core_tables(conn)
@@ -1817,39 +1851,196 @@ class SessionGuard:
                 )
 
             if action_name == "book_fixed_deposit":
-                amount = parse_indian_amount(params.get("amount"))
-                raw_td = params.get("tenure_days")
-                if isinstance(raw_td, str) and not raw_td.strip().isdigit():
-                    tenure_days = parse_fd_tenure_to_days(raw_td) or 365
-                else:
-                    tenure_days = int(parse_indian_amount(raw_td) or 365)
+                draft = self.init_or_get_pending_fd()
                 db_is_senior = self._derive_is_senior(conn)
                 is_senior = db_is_senior if params.get("is_senior") is None else _coerce_bool(params.get("is_senior"), db_is_senior)
                 auto_renew = _coerce_bool(params.get("auto_renew"), False)
-                if amount < 1000:
-                    return {"status": "REJECTED", "message": "Minimum Fixed Deposit amount is ₹1,000."}
-                rate_info = get_fd_rate(tenure_days, is_senior=is_senior)
-                if "error" in rate_info:
-                    return {"status": "REJECTED", "message": rate_info["error"]}
-                acct = self._resolve_account_row(conn, str(params.get("account_no") or ""))
+                lang_code = str(params.get("lang_code") or self.preferred_language or "en-IN")
+                lang_label = str(params.get("lang_label") or self.preferred_language_label or "English")
+                schemes = get_fd_booking_schemes(is_senior=is_senior)
+
+                active_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT account_no, account_type, balance, status FROM accounts "
+                        "WHERE cif_id = ? AND UPPER(status) = 'ACTIVE' ORDER BY rowid ASC",
+                        (self.cif_id,),
+                    ).fetchall()
+                ]
+
+                # 1. Merge explicit amount (never default to 50,000)
+                if "amount" in params and params.get("amount") is not None and str(params.get("amount")).strip() not in ("", "None"):
+                    parsed_amt = parse_indian_amount(params.get("amount"))
+                    if parsed_amt > 0:
+                        if parsed_amt < MIN_FD_BOOKING_AMOUNT:
+                            return {
+                                "status": "REJECTED",
+                                "error_code": "MIN_AMOUNT",
+                                "pending_fd": dict(draft),
+                                "message": _format_fd_min_amount_msg(lang_code, lang_label),
+                            }
+                        if draft.get("amount") != parsed_amt:
+                            draft["amount"] = parsed_amt
+                            # Reset account suggestion/selection if balance eligibility changes
+                            if draft.get("source_account_id"):
+                                chosen = next((a for a in active_rows if a["account_no"] == draft["source_account_id"]), None)
+                                if not chosen or float(chosen["balance"]) < parsed_amt:
+                                    draft["source_account_id"] = None
+                                    draft["source_account_label"] = None
+                            draft["suggested_account_id"] = None
+                            draft["suggested_account_label"] = None
+
+                # 2. Merge explicit tenure (never default to 365 days; enforce minimum 6 months / 182 days)
+                raw_td = params.get("tenure_days")
+                if raw_td is not None and str(raw_td).strip() not in ("", "0", "None"):
+                    parsed_tenure: tuple[int, int | None] | None = None
+                    if isinstance(raw_td, str) and not raw_td.strip().isdigit():
+                        parsed_tenure = extract_fd_tenure(raw_td)
+                    else:
+                        d_val = int(parse_indian_amount(raw_td) or 0)
+                        if d_val > 0:
+                            m_param = params.get("tenure_months")
+                            m_val = int(m_param) if m_param not in (None, "") else _infer_fd_months(d_val)
+                            parsed_tenure = (d_val, m_val)
+                    if parsed_tenure is not None:
+                        t_days, t_months = parsed_tenure
+                        if t_days < MIN_FD_BOOKING_DAYS:
+                            return {
+                                "status": "REJECTED",
+                                "error_code": "MIN_TENURE",
+                                "min_days": MIN_FD_BOOKING_DAYS,
+                                "pending_fd": dict(draft),
+                                "schemes": schemes,
+                                "message": _format_fd_min_tenure_msg(is_senior, lang_code, lang_label),
+                            }
+                        rate_info = get_fd_rate(t_days, is_senior=is_senior)
+                        if "error" in rate_info:
+                            return {
+                                "status": "REJECTED",
+                                "pending_fd": dict(draft),
+                                "message": rate_info["error"],
+                            }
+                        draft["tenure_days"] = t_days
+                        draft["tenure_months"] = t_months if t_months is not None else _infer_fd_months(t_days)
+                        draft["rate_pct"] = rate_info["rate_percent"]
+                        draft["matched_slab"] = rate_info["matched_slab"]
+
+                # 3. Merge explicit source account (never silently pick the first active account)
+                raw_acct = str(params.get("account_no") or "").strip()
+                if raw_acct and raw_acct.lower() not in {"none", "null", "unknown", "account"}:
+                    acct_explicit = self._resolve_account_row(conn, raw_acct)
+                    if not acct_explicit:
+                        return {
+                            "status": "SLOTS_NEEDED",
+                            "missing_slots": ["source_account_id"],
+                            "pending_fd": dict(draft),
+                            "eligible_accounts": _build_fd_account_choices(active_rows, draft.get("amount")),
+                            "schemes": schemes,
+                            "message": _format_fd_account_not_found_msg(active_rows, lang_code, lang_label),
+                        }
+                    if str(acct_explicit.get("status") or "").upper() != "ACTIVE":
+                        return {
+                            "status": "REJECTED",
+                            "pending_fd": dict(draft),
+                            "message": _format_fd_inactive_account_msg(acct_explicit, lang_code, lang_label),
+                        }
+                    if draft.get("amount") is not None and float(acct_explicit["balance"]) < float(draft["amount"]):
+                        eligible_alt = [a for a in active_rows if float(a["balance"]) >= float(draft["amount"])]
+                        return {
+                            "status": "REJECTED",
+                            "error_code": "INSUFFICIENT_BALANCE",
+                            "pending_fd": dict(draft),
+                            "eligible_accounts": _build_fd_account_choices(eligible_alt, draft.get("amount")),
+                            "message": _format_fd_insufficient_bal_msg(acct_explicit, float(draft["amount"]), eligible_alt, lang_code, lang_label),
+                        }
+                    draft["source_account_id"] = acct_explicit["account_no"]
+                    draft["source_account_label"] = _format_fd_account_label(acct_explicit)
+                    draft["suggested_account_id"] = None
+                    draft["suggested_account_label"] = None
+
+                amount = draft.get("amount")
+                tenure_days = draft.get("tenure_days")
+                eligible_accts = (
+                    [a for a in active_rows if float(a["balance"]) >= float(amount)]
+                    if amount is not None
+                    else active_rows
+                )
+                if amount is not None and not eligible_accts:
+                    return {
+                        "status": "REJECTED",
+                        "error_code": "INSUFFICIENT_BALANCE",
+                        "pending_fd": dict(draft),
+                        "message": _format_fd_no_eligible_account_msg(float(amount), active_rows, lang_code, lang_label),
+                    }
+
+                # Track sole eligible account suggestion (confirm once previously suggested or explicitly chosen)
+                if draft.get("source_account_id") is None and amount is not None and len(eligible_accts) == 1:
+                    sole = eligible_accts[0]
+                    if draft.get("suggested_account_id") == sole["account_no"] and tenure_days is not None:
+                        draft["source_account_id"] = sole["account_no"]
+                        draft["source_account_label"] = _format_fd_account_label(sole)
+                    else:
+                        draft["suggested_account_id"] = sole["account_no"]
+                        draft["suggested_account_label"] = _format_fd_account_label(sole)
+
+                missing_slots = [
+                    k for k in ("amount", "tenure_days", "source_account_id")
+                    if draft.get(k) is None
+                ]
+                if missing_slots:
+                    return {
+                        "status": "SLOTS_NEEDED",
+                        "missing_slots": missing_slots,
+                        "pending_fd": dict(draft),
+                        "eligible_accounts": _build_fd_account_choices(eligible_accts, amount),
+                        "schemes": schemes,
+                        "message": _format_fd_slot_prompt(draft, eligible_accts, is_senior, lang_code, lang_label),
+                    }
+
+                # All 3 required slots are explicitly collected and validated — check live account & balance once more
+                acct = self._resolve_account_row(conn, str(draft["source_account_id"]))
                 if not acct:
+                    draft["source_account_id"] = None
+                    draft["source_account_label"] = None
                     return {"status": "ERROR", "message": "Savings account not found."}
                 if str(acct.get("status") or "").upper() != "ACTIVE":
-                    return {"status": "REJECTED", "message": f"Account {mask_number(acct['account_no'])} is {acct['status']} ({acct.get('block_reason')})."}
-                if float(acct["balance"]) < amount:
-                    return {"status": "REJECTED", "message": f"Insufficient balance (₹{acct['balance']:,.2f}) to book ₹{amount:,.2f} FD."}
+                    draft["source_account_id"] = None
+                    draft["source_account_label"] = None
+                    return {"status": "REJECTED", "message": _format_fd_inactive_account_msg(acct, lang_code, lang_label)}
+                if float(acct["balance"]) < float(amount):
+                    draft["source_account_id"] = None
+                    draft["source_account_label"] = None
+                    return {"status": "REJECTED", "message": _format_fd_insufficient_bal_msg(acct, float(amount), [], lang_code, lang_label)}
+
+                rate_info = get_fd_rate(int(tenure_days), is_senior=is_senior)
+                if "error" in rate_info:
+                    return {"status": "REJECTED", "message": rate_info["error"]}
+                acct_short = _format_fd_account_short_name(acct)
+                acct_last4 = str(acct["account_no"])[-4:]
+                fd_meta = {
+                    "amount": float(amount),
+                    "tenure_days": int(tenure_days),
+                    "tenure_months": draft.get("tenure_months"),
+                    "rate_percent": rate_info["rate_percent"],
+                    "matched_slab": rate_info["matched_slab"],
+                    "account_name": acct_short,
+                    "account_last4": acct_last4,
+                    "account_label": f"{acct_short} ({acct_last4})",
+                }
                 return self._stage_tx_otp(
                     "book_fixed_deposit",
                     {
                         "account_no": acct["account_no"],
-                        "amount": amount,
-                        "tenure_days": tenure_days,
+                        "amount": float(amount),
+                        "tenure_days": int(tenure_days),
+                        "tenure_months": draft.get("tenure_months"),
                         "is_senior": is_senior,
                         "rate_percent": rate_info["rate_percent"],
                         "matched_slab": rate_info["matched_slab"],
                         "auto_renew": auto_renew,
                     },
-                    f"booking ₹{amount:,.0f} FD for {tenure_days} days at {rate_info['rate_percent']}% p.a.",
+                    f"booking {_format_inr(float(amount))} FD for {int(tenure_days)} days at {rate_info['rate_percent']}% p.a. from {acct_short} ({acct_last4})",
+                    meta=fd_meta,
                 )
 
             if action_name == "renew_fixed_deposit":
@@ -2144,6 +2335,8 @@ class SessionGuard:
                 return {"status": "ERROR", "message": f"Transaction could not be completed: {exc}"}
 
         self.pending_tx_action = None
+        if action == "book_fixed_deposit":
+            self.clear_pending_fd()
         self.tx_otp_hash = None
         self.tx_otp_salt = None
         self.state = SessionState.COMMITTED
@@ -2251,21 +2444,687 @@ class SessionGuard:
         return hints
 
 
-def parse_fd_tenure_to_days(text: str) -> int | None:
-    """Convert a natural-language FD tenure (e.g. '12 months', '30 months 1 day', '1 year') to exact days."""
-    low = (text or "").lower()
+MIN_FD_BOOKING_DAYS = 182
+MIN_FD_BOOKING_AMOUNT = 1000.0
+
+_DEVANAGARI_DIGITS_TRANS = str.maketrans("०१२३४५६७८९", "0123456789")
+_WORD_NUMBERS_FOR_TENURE: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "eighteen": 18, "twenty four": 24, "thirty": 30, "thirty six": 36,
+    "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "panch": 5,
+    "chhe": 6, "che": 6, "saat": 7, "aath": 8, "nau": 9, "das": 10, "barah": 12,
+    "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5, "पाँच": 5,
+    "छह": 6, "छः": 6, "छे": 6, "सात": 7, "आठ": 8, "नौ": 9, "दस": 10,
+    "ग्यारह": 11, "बारह": 12, "अठारह": 18, "चौबीस": 24, "तीस": 30, "छत्तीस": 36,
+}
+_TENURE_TO_MONTHS_MAP: dict[int, int] = {
+    91: 3, 182: 6, 183: 6, 273: 9, 365: 12, 456: 15, 547: 18, 730: 24, 912: 30, 1095: 36, 1368: 45, 1825: 60,
+}
+
+
+def _normalize_indic_digits(text: str) -> str:
+    return (text or "").translate(_DEVANAGARI_DIGITS_TRANS)
+
+
+def _format_inr(val: float) -> str:
+    """Format INR using Indian digit grouping (e.g., 100000 -> '₹1,00,000')."""
+    n = int(round(float(val)))
+    neg = "-" if n < 0 else ""
+    s = str(abs(n))
+    if len(s) <= 3:
+        return f"{neg}₹{s}"
+    last3 = s[-3:]
+    rest = s[:-3]
+    groups = []
+    while len(rest) > 2:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    if rest:
+        groups.append(rest)
+    groups.reverse()
+    return f"{neg}₹{','.join(groups)},{last3}"
+
+
+def _infer_fd_months(tenure_days: int) -> int | None:
+    return _TENURE_TO_MONTHS_MAP.get(int(tenure_days))
+
+
+def _format_fd_account_short_name(acct: dict[str, Any]) -> str:
+    raw = str(acct.get("account_type") or "Savings Account").strip()
+    cleaned = re.sub(r"\s+Account$", "", raw, flags=re.IGNORECASE).strip()
+    return cleaned or raw
+
+
+def _format_fd_account_label(acct: dict[str, Any]) -> str:
+    return f"{_format_fd_account_short_name(acct)} ({str(acct['account_no'])[-4:]})"
+
+
+def _build_fd_account_choices(accounts: list[dict[str, Any]], amount: float | None = None) -> list[dict[str, Any]]:
+    return [
+        {
+            "account_no": a["account_no"],
+            "last4": str(a["account_no"])[-4:],
+            "label": _format_fd_account_label(a),
+            "balance": float(a.get("balance") or 0.0),
+            "eligible": True if amount is None else float(a.get("balance") or 0.0) >= float(amount),
+        }
+        for a in accounts
+    ]
+
+
+def get_fd_booking_schemes(is_senior: bool = False, rates_path: Path = FD_RATES_JSON_PATH) -> list[dict[str, Any]]:
+    """Return the core bookable FD schemes (>= 6 months / 182 days) backed by fd_rates_structured.json."""
+    out: list[dict[str, Any]] = []
+    for months, days in ((6, 182), (12, 365), (30, 912)):
+        info = get_fd_rate(days, is_senior=is_senior, rates_path=rates_path)
+        if "rate_percent" in info:
+            out.append({
+                "months": months,
+                "days": days,
+                "rate_percent": info["rate_percent"],
+                "matched_slab": info["matched_slab"],
+            })
+    return out
+
+
+def _format_fd_schemes_list_text(schemes: list[dict[str, Any]], lang_code: str, lang_label: str) -> str:
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+    if is_hi_dev:
+        parts = [f"{s['months']} महीने ({s['days']} दिन) पर {s['rate_percent']:.2f}% सालाना" for s in schemes]
+        return f"{', '.join(parts[:-1])}, और {parts[-1]} ब्याज" if len(parts) > 1 else (parts[0] if parts else "")
+    if is_hinglish:
+        parts = [f"{s['months']} mahine ({s['days']} din) par {s['rate_percent']:.2f}% p.a." for s in schemes]
+        return f"{', '.join(parts[:-1])}, aur {parts[-1]}" if len(parts) > 1 else (parts[0] if parts else "")
+    parts = [f"{s['months']} months ({s['days']} days) at {s['rate_percent']:.2f}% p.a." for s in schemes]
+    return f"{', '.join(parts[:-1])}, and {parts[-1]}" if len(parts) > 1 else (parts[0] if parts else "")
+
+
+def _format_fd_tenure_phrase(tenure_days: int, tenure_months: int | None, lang_code: str, lang_label: str) -> str:
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+    m = tenure_months if tenure_months is not None else _infer_fd_months(tenure_days)
+    if m is not None:
+        if is_hi_dev:
+            return f"{m} महीने ({tenure_days} दिन)"
+        if is_hinglish:
+            return f"{m} mahine ({tenure_days} din)"
+        return f"{m} months ({tenure_days} days)"
+    if is_hi_dev:
+        return f"{tenure_days} दिन"
+    if is_hinglish:
+        return f"{tenure_days} din"
+    return f"{tenure_days} days"
+
+
+def _format_fd_min_amount_msg(lang_code: str, lang_label: str) -> str:
+    if lang_label == "Hindi":
+        return "नई FD के लिए न्यूनतम राशि ₹1,000 है। कृपया ₹1,000 या उससे अधिक की राशि बताइए।"
+    if lang_label == "Hinglish" or lang_code == "hi-IN":
+        return "Nayi FD ke liye minimum amount ₹1,000 hai. Kripya ₹1,000 ya usse zyada ki amount batayein."
+    return "The minimum Fixed Deposit amount is ₹1,000. Please share an amount of ₹1,000 or more."
+
+
+def _format_fd_min_tenure_msg(is_senior: bool, lang_code: str, lang_label: str) -> str:
+    schemes_txt = _format_fd_schemes_list_text(get_fd_booking_schemes(is_senior=is_senior), lang_code, lang_label)
+    if lang_label == "Hindi":
+        return f"नई FD के लिए न्यूनतम अवधि 6 महीने (182 दिन) है। कृपया 6 महीने (182 दिन) या उससे अधिक की अवधि चुनिए, जैसे {schemes_txt}।"
+    if lang_label == "Hinglish" or lang_code == "hi-IN":
+        return f"Nayi FD ke liye minimum tenure 6 mahine (182 din) hai. Kripya 6 mahine (182 din) ya usse zyada ki tenure chuniye, jaise {schemes_txt}."
+    return f"The minimum tenure for a new Fixed Deposit is 6 months (182 days). Please choose 6 months (182 days) or longer, such as {schemes_txt}."
+
+
+def _format_fd_inactive_account_msg(acct: dict[str, Any], lang_code: str, lang_label: str) -> str:
+    label = _format_fd_account_label(acct)
+    status = str(acct.get("status") or "INACTIVE")
+    if lang_label == "Hindi":
+        return f"आपका {label} खाता अभी {status} है, इसलिए इससे FD बुक नहीं की जा सकती। कृपया कोई अन्य सक्रिय खाता चुनिए।"
+    if lang_label == "Hinglish" or lang_code == "hi-IN":
+        return f"Aapka {label} account abhi {status} hai, isliye isse FD book nahi ho sakti. Kripya koi aur active account chuniye."
+    return f"Your {label} account is currently {status}, so it cannot be used to book an FD. Please choose another active account."
+
+
+def _format_fd_insufficient_bal_msg(
+    acct: dict[str, Any],
+    amount: float,
+    eligible_alt: list[dict[str, Any]],
+    lang_code: str,
+    lang_label: str,
+) -> str:
+    label = _format_fd_account_label(acct)
+    bal_str = _format_inr(float(acct.get("balance") or 0.0))
+    amt_str = _format_inr(amount)
+    if lang_label == "Hindi":
+        if eligible_alt:
+            alt_str = " या ".join(_format_fd_account_label(a) for a in eligible_alt)
+            return f"आपके {label} खाते में पर्याप्त बैलेंस नहीं है (बैलेंस {bal_str}, आवश्यक {amt_str})। क्या आप {alt_str} से FD बुक करना चाहेंगे?"
+        return f"आपके {label} खाते में {amt_str} की FD के लिए पर्याप्त बैलेंस नहीं है (उपलब्ध बैलेंस {bal_str})।"
+    if lang_label == "Hinglish" or lang_code == "hi-IN":
+        if eligible_alt:
+            alt_str = " ya ".join(_format_fd_account_label(a) for a in eligible_alt)
+            return f"Aapke {label} account mein sufficient balance nahi hai (balance {bal_str}, chahiye {amt_str}). Kya aap {alt_str} se FD book karna chahenge?"
+        return f"Aapke {label} account mein {amt_str} ki FD ke liye sufficient balance nahi hai (available balance {bal_str})."
+    if eligible_alt:
+        alt_str = " or ".join(_format_fd_account_label(a) for a in eligible_alt)
+        return f"Your {label} account has insufficient balance ({bal_str} available for {amt_str}). Would you like to debit {alt_str} instead?"
+    return f"Your {label} account has insufficient balance ({bal_str}) to book a {amt_str} Fixed Deposit."
+
+
+def _format_fd_no_eligible_account_msg(amount: float, active_rows: list[dict[str, Any]], lang_code: str, lang_label: str) -> str:
+    amt_str = _format_inr(amount)
+    if lang_label == "Hindi":
+        if not active_rows:
+            return "आपके पास FD बुक करने के लिए अभी कोई सक्रिय बचत खाता नहीं है।"
+        bals = ", ".join(f"{_format_fd_account_label(a)}: {_format_inr(float(a['balance']))}" for a in active_rows)
+        return f"आपके किसी भी सक्रिय खाते में {amt_str} की FD के लिए पर्याप्त बैलेंस नहीं है ({bals})। कृपया कम रकम बताइए।"
+    if lang_label == "Hinglish" or lang_code == "hi-IN":
+        if not active_rows:
+            return "Aapke paas FD book karne ke liye abhi koi active savings account nahi hai."
+        bals = ", ".join(f"{_format_fd_account_label(a)}: {_format_inr(float(a['balance']))}" for a in active_rows)
+        return f"Aapke kisi bhi active account mein {amt_str} ki FD ke liye sufficient balance nahi hai ({bals}). Kripya kam amount batayein."
+    if not active_rows:
+        return "You currently have no active savings account available to book a Fixed Deposit."
+    bals = ", ".join(f"{_format_fd_account_label(a)}: {_format_inr(float(a['balance']))}" for a in active_rows)
+    return f"None of your active accounts have sufficient balance for a {amt_str} Fixed Deposit ({bals}). Please choose a lower amount."
+
+
+def _format_fd_account_not_found_msg(active_rows: list[dict[str, Any]], lang_code: str, lang_label: str) -> str:
+    joined = (
+        " या ".join(_format_fd_account_label(a) for a in active_rows)
+        if lang_label == "Hindi"
+        else " ya ".join(_format_fd_account_label(a) for a in active_rows)
+        if (lang_label == "Hinglish" or lang_code == "hi-IN")
+        else " or ".join(_format_fd_account_label(a) for a in active_rows)
+    )
+    if lang_label == "Hindi":
+        return f"वह खाता नहीं मिला। कृपया बताइए आप कौन सा सक्रिय खाता चुनना चाहते हैं: {joined}?"
+    if lang_label == "Hinglish" or lang_code == "hi-IN":
+        return f"Woh account nahi mila. Kripya batayein aap kaunsa active account select karna chahte hain: {joined}?"
+    return f"I could not find that account. Please choose one of your active accounts: {joined}."
+
+
+def _format_fd_slot_prompt(
+    draft: dict[str, Any],
+    eligible_accts: list[dict[str, Any]],
+    is_senior: bool,
+    lang_code: str,
+    lang_label: str,
+) -> str:
+    """Build a crisp localized slot-filling prompt for the missing new-FD fields."""
+    amount = draft.get("amount")
+    tenure_days = draft.get("tenure_days")
+    tenure_months = draft.get("tenure_months")
+    rate_pct = draft.get("rate_pct")
+    source_acct_id = draft.get("source_account_id")
+    schemes_txt = _format_fd_schemes_list_text(get_fd_booking_schemes(is_senior=is_senior), lang_code, lang_label)
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+
+    def _acct_list_txt(with_bal: bool = False) -> str:
+        items = [
+            f"{_format_fd_account_short_name(a)} ({str(a['account_no'])[-4:]}, {_format_inr(float(a['balance']))})"
+            if with_bal
+            else _format_fd_account_label(a)
+            for a in eligible_accts
+        ]
+        if is_hi_dev:
+            return " या ".join(items) if len(items) == 2 else ", ".join(items)
+        if is_hinglish:
+            return " ya ".join(items) if len(items) == 2 else ", ".join(items)
+        return " or ".join(items) if len(items) == 2 else ", ".join(items)
+
+    # Case 1: Nothing filled yet
+    if amount is None and tenure_days is None:
+        if is_hi_dev:
+            acct_part = (
+                f", और किस खाते ({_acct_list_txt()}) से राशि काटनी है"
+                if len(eligible_accts) > 1
+                else ""
+            )
+            return (
+                f"ज़रूर, मैं नई FD बुक करने में आपकी मदद कर सकती हूँ। "
+                f"हमारे प्रमुख विकल्प हैं: {schemes_txt} (न्यूनतम अवधि 6 महीने / 182 दिन)। "
+                f"कृपया बताइए आप कौन सी अवधि चुनना चाहेंगे, कितनी रकम जमा करना चाहते हैं{acct_part}?"
+            )
+        if is_hinglish:
+            acct_part = (
+                f", aur kis account ({_acct_list_txt()}) se amount debit karni hai"
+                if len(eligible_accts) > 1
+                else ""
+            )
+            return (
+                f"Zaroor, main nayi FD book karne mein aapki madad kar sakti hoon. "
+                f"Humare pramukh options hain: {schemes_txt} (minimum tenure 6 mahine / 182 din). "
+                f"Kripya batayein aap kaunsi tenure chunenge, kitni rakam jama karni hai{acct_part}?"
+            )
+        acct_part = (
+            f", and which account ({_acct_list_txt()}) to debit"
+            if len(eligible_accts) > 1
+            else ""
+        )
+        return (
+            f"Sure, I can help you book a new Fixed Deposit. "
+            f"Our key options are: {schemes_txt} (minimum tenure 6 months / 182 days). "
+            f"Please let me know which tenure you prefer, how much you would like to deposit{acct_part}."
+        )
+
+    # Case 2: Amount known, tenure missing
+    if amount is not None and tenure_days is None:
+        amt_str = _format_inr(float(amount))
+        if len(eligible_accts) == 1:
+            sole = eligible_accts[0]
+            sole_lbl = _format_fd_account_label(sole)
+            sole_bal = _format_inr(float(sole["balance"]))
+            if is_hi_dev:
+                return (
+                    f"ठीक है, {amt_str} की FD के लिए प्रमुख विकल्प हैं: {schemes_txt}। "
+                    f"यह राशि केवल आपके {sole_lbl} खाते (बैलेंस {sole_bal}) से पूरी हो सकती है—क्या मैं इसी खाते से FD बुक करूँ? "
+                    f"कृपया बताइए आप कौन सी अवधि चुनना चाहेंगे?"
+                )
+            if is_hinglish:
+                return (
+                    f"Theek hai, {amt_str} ki FD ke liye pramukh options hain: {schemes_txt}. "
+                    f"Yeh amount sirf aapke {sole_lbl} account (balance {sole_bal}) se cover ho sakti hai—kya main isi account se book karoon? "
+                    f"Kripya batayein aap kaunsi tenure chunenge?"
+                )
+            return (
+                f"Got it, for a {amt_str} FD our key options are: {schemes_txt}. "
+                f"Only your {sole_lbl} account (balance {sole_bal}) can cover {amt_str}—shall I use it? "
+                f"Also, which tenure would you like?"
+            )
+        if is_hi_dev:
+            acct_q = f" और किस खाते ({_acct_list_txt(True)}) से राशि काटनी है?" if (source_acct_id is None and len(eligible_accts) > 1) else "?"
+            return f"ठीक है, {amt_str} की FD के लिए प्रमुख विकल्प हैं: {schemes_txt}। कृपया बताइए आप कौन सी अवधि चुनना चाहेंगे{acct_q}"
+        if is_hinglish:
+            acct_q = f" aur kis account ({_acct_list_txt(True)}) se debit karna hai?" if (source_acct_id is None and len(eligible_accts) > 1) else "?"
+            return f"Theek hai, {amt_str} ki FD ke liye pramukh options hain: {schemes_txt}. Kripya batayein aap kaunsi tenure chunenge{acct_q}"
+        acct_q = f", and which account ({_acct_list_txt(True)}) would you like to debit?" if (source_acct_id is None and len(eligible_accts) > 1) else "?"
+        return f"Got it, for a {amt_str} FD our key options are: {schemes_txt}. Which tenure would you like{acct_q}"
+
+    # Case 3: Tenure known, amount missing
+    if tenure_days is not None and amount is None:
+        t_txt = _format_fd_tenure_phrase(int(tenure_days), tenure_months, lang_code, lang_label)
+        if is_hi_dev:
+            acct_part = (
+                f" और किस खाते ({_acct_list_txt()}) से राशि काटनी है?"
+                if (source_acct_id is None and len(eligible_accts) > 1)
+                else "?"
+            )
+            return f"{t_txt} की FD पर {rate_pct:.2f}% सालाना ब्याज मिलेगा। कृपया बताइए कि आप कितनी रकम जमा करना चाहेंगे{acct_part}"
+        if is_hinglish:
+            acct_part = (
+                f" aur kis account ({_acct_list_txt()}) se debit karna hai?"
+                if (source_acct_id is None and len(eligible_accts) > 1)
+                else "?"
+            )
+            return f"{t_txt} ki FD par {rate_pct:.2f}% saalana byaaj milega. Kripya batayein ki aap kitni rakam jama karna chahenge{acct_part}"
+        acct_part = (
+            f" and which account ({_acct_list_txt()}) would you like to debit?"
+            if (source_acct_id is None and len(eligible_accts) > 1)
+            else "?"
+        )
+        return f"A {t_txt} FD earns {rate_pct:.2f}% p.a. How much would you like to deposit{acct_part}"
+
+    # Case 4: Both amount and tenure known, source account still needs confirmation
+    amt_str = _format_inr(float(amount))
+    t_txt = _format_fd_tenure_phrase(int(tenure_days), tenure_months, lang_code, lang_label)
+    if len(eligible_accts) == 1:
+        sole = eligible_accts[0]
+        sole_lbl = _format_fd_account_label(sole)
+        sole_bal = _format_inr(float(sole["balance"]))
+        if is_hi_dev:
+            return (
+                f"{amt_str} की {t_txt} की FD पर {rate_pct:.2f}% सालाना ब्याज मिलेगा। "
+                f"यह राशि केवल आपके {sole_lbl} खाते (बैलेंस {sole_bal}) से पूरी हो सकती है—क्या मैं इसी खाते से FD बुक करके OTP भेज दूँ?"
+            )
+        if is_hinglish:
+            return (
+                f"{amt_str} ki {t_txt} ki FD par {rate_pct:.2f}% p.a. milega. "
+                f"Yeh amount sirf aapke {sole_lbl} account (balance {sole_bal}) se cover ho sakti hai—kya main isi account se FD book karke OTP bhej doon?"
+            )
+        return (
+            f"A {amt_str} FD for {t_txt} earns {rate_pct:.2f}% p.a. "
+            f"Only your {sole_lbl} account (balance {sole_bal}) can cover this amount—shall I debit it and send the Transaction OTP?"
+        )
+    if is_hi_dev:
+        return (
+            f"{amt_str} की {t_txt} की FD पर {rate_pct:.2f}% सालाना ब्याज मिलेगा। "
+            f"कृपया बताइए आप किस खाते से राशि कटवाना चाहेंगे: {_acct_list_txt(True)}?"
+        )
+    if is_hinglish:
+        return (
+            f"{amt_str} ki {t_txt} ki FD par {rate_pct:.2f}% p.a. milega. "
+            f"Kripya batayein aap kis account se debit karna chahenge: {_acct_list_txt(True)}?"
+        )
+    return (
+        f"A {amt_str} FD for {t_txt} earns {rate_pct:.2f}% p.a. "
+        f"Which account would you like to debit: {_acct_list_txt(True)}?"
+    )
+
+
+def format_fd_schemes_reply(
+    guard: SessionGuard,
+    lang_code: str = "en-IN",
+    lang_label: str = "English",
+) -> str:
+    """List available FD schemes/rates while preserving guard.pending_fd (including amount)."""
+    guard.require_authenticated()
+    with get_db_connection(guard.db_path) as conn:
+        guard._ensure_core_tables(conn)
+        is_senior = guard._derive_is_senior(conn)
+        active_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT account_no, account_type, balance, status FROM accounts "
+                "WHERE cif_id = ? AND UPPER(status) = 'ACTIVE' ORDER BY rowid ASC",
+                (guard.cif_id,),
+            ).fetchall()
+        ]
+    draft = guard.pending_fd or {}
+    amount = draft.get("amount")
+    schemes_txt = _format_fd_schemes_list_text(get_fd_booking_schemes(is_senior=is_senior), lang_code, lang_label)
+    is_hi_dev = lang_label == "Hindi"
+    is_hinglish = lang_label == "Hinglish" or (lang_code == "hi-IN" and not is_hi_dev)
+
+    if amount is not None:
+        amt_str = _format_inr(float(amount))
+        eligible = [a for a in active_rows if float(a["balance"]) >= float(amount)]
+        if is_hi_dev:
+            acct_note = (
+                f" यह राशि आपके {_format_fd_account_label(eligible[0])} खाते से पूरी हो सकती है।"
+                if len(eligible) == 1
+                else ""
+            )
+            return f"{amt_str} की FD के लिए हमारे प्रमुख विकल्प हैं: {schemes_txt} (न्यूनतम अवधि 6 महीने / 182 दिन)।{acct_note} कृपया बताइए आप कौन सी अवधि चुनना चाहेंगे?"
+        if is_hinglish:
+            acct_note = (
+                f" Yeh amount aapke {_format_fd_account_label(eligible[0])} account se cover ho sakti hai."
+                if len(eligible) == 1
+                else ""
+            )
+            return f"{amt_str} ki FD ke liye humare pramukh options hain: {schemes_txt} (minimum tenure 6 mahine / 182 din).{acct_note} Kripya batayein aap kaunsi tenure chunenge?"
+        acct_note = (
+            f" Your {_format_fd_account_label(eligible[0])} account can cover this amount."
+            if len(eligible) == 1
+            else ""
+        )
+        return f"For a {amt_str} Fixed Deposit, our key options are: {schemes_txt} (minimum tenure 6 months / 182 days).{acct_note} Which tenure would you like to choose?"
+
+    if is_hi_dev:
+        return f"नई FD के लिए हमारे प्रमुख विकल्प हैं: {schemes_txt} (न्यूनतम अवधि 6 महीने / 182 दिन)। कृपया बताइए आप कौन सी अवधि चुनना चाहेंगे और कितनी रकम जमा करना चाहते हैं?"
+    if is_hinglish:
+        return f"Nayi FD ke liye humare pramukh options hain: {schemes_txt} (minimum tenure 6 mahine / 182 din). Kripya batayein aap kaunsi tenure chunenge aur kitni rakam jama karni hai?"
+    return f"For a new Fixed Deposit, our key options are: {schemes_txt} (minimum tenure 6 months / 182 days). Which tenure would you prefer and how much would you like to deposit?"
+
+
+def format_fd_otp_message(
+    amount: float,
+    tenure_days: int,
+    rate_percent: float,
+    account_name: str,
+    account_last4: str,
+    lang_code: str = "en-IN",
+    lang_label: str = "English",
+    tenure_months: int | None = None,
+) -> str:
+    """Build a purely localized FD Transaction OTP confirmation message with zero English leakage."""
+    amt_str = _format_inr(float(amount))
+    m = tenure_months if tenure_months is not None else _infer_fd_months(int(tenure_days))
+    if lang_label == "Hindi":
+        if m is not None:
+            return (
+                f"जी, {amt_str} की {m} महीने ({int(tenure_days)} दिन, {rate_percent}% सालाना ब्याज) की FD "
+                f"आपके {account_name} खाते ({account_last4}) से बुक करने के लिए मैंने आपके पंजीकृत मोबाइल नंबर पर "
+                f"6 अंकों का ट्रांज़ैक्शन OTP भेज दिया है। कृपया पुष्टि के लिए वह OTP बताइए।"
+            )
+        return (
+            f"जी, {amt_str} की {int(tenure_days)} दिन ({rate_percent}% सालाना ब्याज) की FD "
+            f"आपके {account_name} खाते ({account_last4}) से बुक करने के लिए मैंने आपके पंजीकृत मोबाइल नंबर पर "
+            f"6 अंकों का ट्रांज़ैक्शन OTP भेज दिया है। कृपया पुष्टि के लिए वह OTP बताइए।"
+        )
+    if lang_label == "Hinglish" or (lang_code == "hi-IN" and lang_label not in {"English", "Marathi", "Gujarati"}):
+        if m is not None:
+            return (
+                f"Ji, {amt_str} ki {m} mahine ({int(tenure_days)} din, {rate_percent}% saalana byaaj) ki FD "
+                f"aapke {account_name} account ({account_last4}) se book karne ke liye maine aapke registered mobile number par "
+                f"6-digit Transaction OTP bhej diya hai. Kripya confirmation ke liye woh OTP batayein."
+            )
+        return (
+            f"Ji, {amt_str} ki {int(tenure_days)} din ({rate_percent}% saalana byaaj) ki FD "
+            f"aapke {account_name} account ({account_last4}) se book karne ke liye maine aapke registered mobile number par "
+            f"6-digit Transaction OTP bhej diya hai. Kripya confirmation ke liye woh OTP batayein."
+        )
+    if lang_code == "mr-IN" or lang_label == "Marathi":
+        t_part = f"{m} महिने ({int(tenure_days)} दिवस" if m is not None else f"{int(tenure_days)} दिवस"
+        return (
+            f"{amt_str} ची {t_part}, {rate_percent}% वार्षिक व्याज) ची FD तुमच्या {account_name} खात्यातून ({account_last4}) बुक करण्यासाठी "
+            f"मी तुमच्या नोंदणीकृत मोबाइल नंबरवर 6-अंकी OTP पाठवला आहे. कृपया पुष्टीसाठी तो OTP सांगा."
+        )
+    if lang_code == "gu-IN" or lang_label == "Gujarati":
+        t_part = f"{m} મહિના ({int(tenure_days)} દિવસ" if m is not None else f"{int(tenure_days)} દિવસ"
+        return (
+            f"{amt_str} ની {t_part}, {rate_percent}% વાર્ષિક વ્યાજ) ની FD તમારા {account_name} ખાતામાંથી ({account_last4}) બુક કરવા માટે "
+            f"મેં તમારા રજિસ્ટર્ડ મોબાઇલ નંબર પર 6-અંકનો OTP મોકલ્યો છે. કૃપા કરીને OTP જણાવો."
+        )
+    t_en = f"{m} months ({int(tenure_days)} days)" if m is not None else f"{int(tenure_days)} days"
+    return (
+        f"I have sent a 6-digit Transaction OTP to your registered mobile number to book a {amt_str} FD "
+        f"for {t_en} at {rate_percent}% p.a. from your {account_name} account ({account_last4}). "
+        f"Please share the OTP to confirm."
+    )
+
+
+def extract_fd_tenure(text: str) -> tuple[int, int | None] | None:
+    """Parse natural-language FD tenure across EN/HI/Hinglish (handling Devanagari vowel marks) into (days, months)."""
+    low = _normalize_indic_digits(text or "").lower()
     if not low:
         return None
-    years_m = re.search(r"(\d+)\s*(?:years?|yrs?|साल|वर्ष)\b", low)
-    months_m = re.search(r"(\d+)\s*(?:months?|mos?|महीने|महीना|महिन्या)\b", low)
-    days_m = re.search(r"(\d+)\s*(?:days?|दिन)\b", low)
+    # Replace word numbers immediately before tenure unit words
+    for word, num in sorted(_WORD_NUMBERS_FOR_TENURE.items(), key=lambda kv: -len(kv[0])):
+        low = re.sub(
+            rf"(?<![a-zA-Z\u0900-\u097F\u0A80-\u0AFF]){re.escape(word)}(?=\s+(?:years?|yrs?|months?|mos?|days?|साल|वर्ष|महीने|महीना|महिन्या|दिन|mahine|mahina|mahino|saal|sal|varsh|din)(?![a-zA-Z\u0900-\u097F\u0A80-\u0AFF]))",
+            str(num),
+            low,
+        )
+    nb_after = r"(?![a-zA-Z\u0900-\u097F\u0A80-\u0AFF])"
+    years_m = re.search(rf"(\d+(?:\.\d+)?)\s*(?:years?|yrs?|साल|वर्ष|saal|sal|varsh){nb_after}", low)
+    months_m = re.search(rf"(\d+)\s*(?:months?|mos?|महीने|महीना|महिन्या|mahine|mahina|mahino){nb_after}", low)
+    days_m = re.search(rf"(\d+)\s*(?:days?|दिन|din){nb_after}", low)
     if not (years_m or months_m or days_m):
         return None
-    years = int(years_m.group(1)) if years_m else 0
-    months = int(months_m.group(1)) if months_m else 0
-    days = int(days_m.group(1)) if days_m else 0
-    total_days = (years * 365) + ((months * 365) // 12) + days
-    return total_days if total_days > 0 else None
+    years_val = float(years_m.group(1)) if years_m else 0.0
+    months_val = int(months_m.group(1)) if months_m else 0
+    days_val = int(days_m.group(1)) if days_m else 0
+    total_days = int(round(years_val * 365)) + ((months_val * 365) // 12) + days_val
+    if total_days <= 0:
+        return None
+    total_months: int | None = None
+    if days_val == 0 and (years_val > 0 or months_val > 0):
+        calc_m = years_val * 12 + months_val
+        if abs(calc_m - round(calc_m)) < 1e-6:
+            total_months = int(round(calc_m))
+    elif total_days in _TENURE_TO_MONTHS_MAP:
+        total_months = _TENURE_TO_MONTHS_MAP[total_days]
+    return total_days, total_months
+
+
+def parse_fd_tenure_to_days(text: str) -> int | None:
+    """Convert a natural-language FD tenure (e.g. '12 months', '6 महीने', '30 months 1 day', '1 year') to exact days."""
+    parsed = extract_fd_tenure(text)
+    return parsed[0] if parsed is not None else None
+
+
+def extract_fd_amount(text: str) -> float | None:
+    """Extract an explicit FD deposit amount from caller text without confusing tenure numbers or 4-digit account IDs."""
+    s = _normalize_indic_digits(text or "").lower().strip()
+    if not s:
+        return None
+    # Handle Hindi spoken lakh phrases before stripping anything
+    hindi_specials = (
+        ("डेढ़ लाख", 150000.0), ("सवा लाख", 125000.0), ("ढाई लाख", 250000.0),
+        ("एक लाख", 100000.0), ("दो लाख", 200000.0), ("तीन लाख", 300000.0),
+        ("चार लाख", 400000.0), ("पांच लाख", 500000.0), ("पाँच लाख", 500000.0),
+        ("दस हजार", 10000.0), ("दस हज़ार", 10000.0), ("बीस हजार", 20000.0), ("बीस हज़ार", 20000.0),
+        ("पच्चीस हजार", 25000.0), ("पच्चीस हज़ार", 25000.0), ("पचास हजार", 50000.0), ("पचास हज़ार", 50000.0),
+        ("sawa lakh", 125000.0), ("dedh lakh", 150000.0), ("paune do lakh", 175000.0),
+        ("dhai lakh", 250000.0), ("ek lakh", 100000.0), ("do lakh", 200000.0),
+        ("pachas hazaar", 50000.0), ("pachas hazar", 50000.0), ("das hazaar", 10000.0), ("das hazar", 10000.0),
+    )
+    for phrase, val in hindi_specials:
+        if phrase in s:
+            return val
+    # Strip dates and tenure phrases so '6' in '6 months' or '2026' is never mistaken for deposit amount
+    s_clean = re.sub(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b", " ", s)
+    nb_after = r"(?![a-zA-Z\u0900-\u097F\u0A80-\u0AFF])"
+    s_clean = re.sub(rf"\d+(?:\.\d+)?\s*(?:years?|yrs?|months?|mos?|days?|साल|वर्ष|महीने|महीना|महिन्या|दिन|mahine|mahina|mahino|saal|sal|varsh|din){nb_after}", " ", s_clean)
+    # Strip 4-digit account references when preceded by account markers
+    s_clean = re.sub(r"(?:account|acct|a/c|ending in|from|खाता|खाते)\s*(?:no\.?|number)?\s*\d{4,16}", " ", s_clean)
+    s_clean = re.sub(r"\d{4,16}\s*(?:से|खाते|खाता|account)", " ", s_clean)
+
+    # 1. Explicit multiplier amounts (crore / lakh / thousand / k)
+    m_cr = re.search(rf"(\d+(?:\.\d+)?)\s*(?:cr|crore|crores|करोड़){nb_after}", s_clean)
+    if m_cr:
+        return float(m_cr.group(1)) * 10000000.0
+    m_lk = re.search(rf"(\d+(?:\.\d+)?)\s*(?:l|lac|lacs|lakh|lakhs|लाख){nb_after}", s_clean)
+    if m_lk:
+        return float(m_lk.group(1)) * 100000.0
+    m_k = re.search(rf"(\d+(?:\.\d+)?)\s*(?:k|thousand|hazaar|hazar|हज़ार|हजार){nb_after}", s_clean)
+    if m_k:
+        return float(m_k.group(1)) * 1000.0
+
+    # 2. Currency-marked numbers (allows catching amounts < ₹1,000 like '₹500')
+    m_cur = re.search(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)", s_clean)
+    if m_cur:
+        return float(m_cur.group(1).replace(",", ""))
+    m_rup = re.search(rf"([\d,]+(?:\.\d+)?)\s*(?:रुपये|रुपए|rupaye|rupees|rs\.?|inr){nb_after}", s_clean)
+    if m_rup:
+        return float(m_rup.group(1).replace(",", ""))
+
+    # 3. Comma-formatted Indian/Western numbers (e.g. 1,00,000 or 50,000)
+    m_comma = re.search(r"(\d{1,3}(?:,\d{2,3})+(?:\.\d+)?)", s_clean)
+    if m_comma:
+        return float(m_comma.group(1).replace(",", ""))
+
+    # 4. Bare numeric amounts >= 500 that are not 4-digit account IDs (handled in extract_fd_account_ref)
+    for m_num in re.finditer(r"(?<!\d)(\d{3,9}(?:\.\d+)?)(?!\d)", s_clean):
+        val = float(m_num.group(1))
+        if val >= 100.0:
+            return val
+    return None
+
+
+def extract_fd_account_ref(text: str, accounts: list[dict[str, Any]] | None = None) -> str | None:
+    """Extract an explicit debit account reference (last-4 matching a real account or type keyword)."""
+    low = _normalize_indic_digits(text or "").lower()
+    if not low:
+        return None
+    for d4 in re.findall(r"(?<!\d)(\d{4,16})(?!\d)", low):
+        tail = d4[-4:]
+        if accounts is not None:
+            if any(str(a.get("account_no") or "").endswith(tail) for a in accounts):
+                return tail
+    for kw, target in (
+        ("royale", "royale"), ("royal", "royale"), ("रॉयल", "royale"),
+        ("salary", "salary"), ("सैलरी", "salary"),
+        ("value", "value"), ("वैल्यू", "value"),
+    ):
+        if kw in low:
+            return target
+    return None
+
+
+def is_new_fd_booking_intent(text: str) -> bool:
+    """Detect explicit intent to open/book a new Fixed Deposit (excludes status, rate-only, close, renew)."""
+    low = (text or "").lower().strip()
+    if not low:
+        return False
+    has_fd = any(k in low for k in ("fd", "fixed deposit", "एफडी", "फिक्स्ड डिपॉज़िट", "फिक्स्ड डिपॉजिट"))
+    if not has_fd:
+        return False
+    blocked = ("renew", "close", "break", "premature", "active", "status", "total fd", "कुल एफडी", "बंद", "रिन्यू", "मैच्योर")
+    if any(b in low for b in blocked):
+        return False
+    booking_cues = (
+        "book", "open", "create", "start", "new fd", "new fixed deposit",
+        "karwani", "karwana", "karani", "karana", "banani", "banwana", "banao", "bnao",
+        "karni", "karna", "karwao", "खोल", "करवा", "करनी", "करना", "बना", "बुक", "नई fd", "नई एफडी",
+    )
+    if any(c in low for c in booking_cues):
+        return True
+    return False
+
+
+def is_fd_scheme_question(text: str) -> bool:
+    """Detect clarifying questions about available FD schemes, tenure options, or interest rates."""
+    low = (text or "").lower().strip()
+    if not low:
+        return False
+    cues = (
+        "scheme", "schemes", "स्कीम", "plan", "plans", "option", "options", "विकल्प",
+        "interest rate", "rate", "rates", "interest", "byaaj", "ब्याज", "दर",
+        "kitna milega", "kya milega", "कितना मिलेगा", "क्या मिलेगा",
+    )
+    return any(c in low for c in cues)
+
+
+def is_fd_cancel_intent(text: str) -> bool:
+    """Detect explicit cancellation of an in-progress FD booking draft."""
+    low = (text or "").lower().strip()
+    if not low:
+        return False
+    return any(
+        c in low
+        for c in (
+            "cancel", "stop", "forget it", "leave it", "don't want", "dont want", "not now",
+            "nahi chahiye", "nahi karni", "nahi karwani", "mat karo", "chhod do", "rehne do",
+            "कैंसल", "रद्द", "मत करो", "नहीं करनी", "नहीं करवानी", "छोड़ दो", "रहने दो", "नहीं चाहिए",
+        )
+    )
+
+
+def resolve_fd_booking_turn(
+    guard: SessionGuard,
+    user_text: str,
+    lang_code: str = "en-IN",
+    lang_label: str = "English",
+) -> dict[str, Any]:
+    """Deterministically merge explicitly stated FD slots into guard.pending_fd without implicit defaults."""
+    guard.require_authenticated()
+    with get_db_connection(guard.db_path) as conn:
+        guard._ensure_core_tables(conn)
+        all_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT account_no, account_type, balance, status FROM accounts WHERE cif_id = ? ORDER BY rowid ASC",
+                (guard.cif_id,),
+            ).fetchall()
+        ]
+
+    acct_ref = extract_fd_account_ref(user_text, accounts=all_rows)
+    tenure_parsed = extract_fd_tenure(user_text)
+    amt_parsed = extract_fd_amount(user_text)
+    # Prevent a matched 4-digit account number (like '4521') from being parsed as the deposit amount
+    if acct_ref and acct_ref.isdigit() and amt_parsed is not None and int(round(amt_parsed)) == int(acct_ref):
+        amt_parsed = None
+
+    params: dict[str, Any] = {"lang_code": lang_code, "lang_label": lang_label}
+    if amt_parsed is not None:
+        params["amount"] = amt_parsed
+    if tenure_parsed is not None:
+        params["tenure_days"] = tenure_parsed[0]
+        if tenure_parsed[1] is not None:
+            params["tenure_months"] = tenure_parsed[1]
+    if acct_ref is not None:
+        params["account_no"] = acct_ref
+    elif guard.pending_fd and guard.pending_fd.get("suggested_account_id"):
+        # Explicit confirmation ("हाँ", "yes", "ji") confirms the previously suggested sole eligible account
+        yes_norm = SessionGuard.normalize_yes_no_text(user_text)
+        if yes_norm and SessionGuard.match_transfer_confirm_reply(user_text) == "YES":
+            params["account_no"] = guard.pending_fd["suggested_account_id"]
+
+    res = guard.initiate_banking_action("book_fixed_deposit", params)
+    return {"status": str(res.get("status") or ""), "tool_result": res}
 
 
 def get_fd_rate(

@@ -52,12 +52,20 @@ from backend.session_guard import (
     SessionState,
     _coerce_bool,
     compute_is_senior,
+    extract_fd_account_ref,
+    extract_fd_amount,
+    extract_fd_tenure,
     format_balance_fd_readback,
+    format_fd_otp_message,
+    format_fd_schemes_reply,
     format_loan_rates_reply,
     get_fd_rate,
     get_loan_rates,
     is_account_freeze_request,
+    is_fd_cancel_intent,
+    is_fd_scheme_question,
     is_loan_rate_query,
+    is_new_fd_booking_intent,
     is_simple_balance_or_fd_query,
     load_kb_index,
     mask_number,
@@ -65,6 +73,7 @@ from backend.session_guard import (
     normalize_spoken_digits,
     parse_fd_tenure_to_days,
     resolve_account_freeze_turn,
+    resolve_fd_booking_turn,
     parse_indian_amount,
     redact_sensitive_text,
     resolve_customer_entity,
@@ -110,6 +119,7 @@ SYSTEM_PROMPT = """You are Sankalp, AU Small Finance Bank's concise phone bankin
   - NO REPEATED LOGIN OTP: Once AUTHENTICATED for a session, NEVER ask for mobile number, CIF ID, or login OTP again.
   - For public KB queries while UNVERIFIED, answer directly from KB without asking for mobile/CIF/OTP.
   - For account actions (`freeze_account`, `unblock_account`, `unblock_card`, `replace_card`, `update_card_controls`, `book_fixed_deposit`, `renew_fixed_deposit`, `close_fixed_deposit`, `transfer_funds`, `stop_cheque`, `request_cheque_book`), call the initiate tool first to validate status/balance/eligibility and stage a 6-digit Transaction OTP; then call `confirm_transaction_otp` once OTP is given.
+  - For new FD booking (`book_fixed_deposit`), NEVER assume default amount (₹50,000), tenure (365 days), or debit account. Collect amount, tenure (minimum 6 months / 182 days), and debit account explicitly first; preserve `pending_fd` across intermediate scheme/rate questions; in Hindi always use feminine grammar "कितनी रकम".
   - Never confuse CIF ID 9999 with Debit Card 9999. Route self-service account freeze requests to `freeze_account`, not human onboarding handoff.
   - Always confirm temporary vs. permanent card block via `block_card` (confirmed=False first, then confirmed=True on Yes/Haan); abort on hesitation.
 - Credential Protection (Non-Bypassable):
@@ -353,17 +363,22 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "book_fixed_deposit",
-            "description": "Book a new Fixed Deposit using get_fd_rate(), validate ACTIVE account & balance >= amount (min Rs 1000), and stage Transaction OTP.",
+            "description": (
+                "Draft or book a new Fixed Deposit via conversational slot-filling with NO default amount, tenure, or account. "
+                "Pass ONLY slots explicitly stated by the caller (amount, tenure_days, account_no); partial values persist in pending_fd "
+                "and Transaction OTP is staged only after amount (>= Rs 1000), tenure (>= 182 days / 6 months), and ACTIVE source account "
+                "with sufficient balance are all confirmed."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "account_no": {"type": "string"},
-                    "amount": {"type": "number"},
-                    "tenure_days": {"type": "integer"},
+                    "account_no": {"type": "string", "description": "Explicitly chosen debit account number or last 4 digits (omit if not chosen yet)"},
+                    "amount": {"type": "number", "description": "Explicitly stated deposit amount in INR (omit if not stated yet; NEVER default to 50000)"},
+                    "tenure_days": {"type": "integer", "description": "Explicitly stated tenure in exact days, minimum 182 days / 6 months (omit if not stated yet; NEVER default to 365)"},
                     "is_senior": {"type": "boolean"},
                     "auto_renew": {"type": "boolean"},
                 },
-                "required": ["amount", "tenure_days"],
+                "required": [],
             },
         },
     },
@@ -1089,11 +1104,54 @@ def _validate_incoming_audio(audio_base64: str, mime_type: str = "audio/webm", m
     return audio_bytes, "ok"
 
 
+def _resolve_stt_language_code(
+    guard: SessionGuard | None = None,
+    session_lang_code: str = "en-IN",
+    session_lang_label: str = "English",
+    session_lang_locked: bool = False,
+) -> str:
+    """Lock Sarvam STT language_code when session language is set to Hindi or locked to English; keep Hinglish/auto-detect as 'unknown'."""
+    if guard is not None and guard.language_locked:
+        if guard.preferred_language_label == "Hinglish":
+            return "unknown"
+        if guard.preferred_language_label == "Hindi" or guard.preferred_language == "hi-IN":
+            return "hi-IN"
+        if guard.preferred_language_label == "English" or guard.preferred_language == "en-IN":
+            return "en-IN"
+        return "unknown"
+    if session_lang_locked and session_lang_label != "Hinglish":
+        if session_lang_label == "Hindi" or session_lang_code == "hi-IN":
+            return "hi-IN"
+    return "unknown"
+
+
+def _hindi_repeat_reply() -> str:
+    return "माफ़ कीजिए, आवाज़ साफ़ नहीं आ रही थी—क्या आप कृपया हिंदी में दोबारा बोल सकते हैं?"
+
+
+def _is_unexpected_gujarati_in_hindi_mode(
+    text: str,
+    turn_lang_label: str,
+    guard: SessionGuard,
+) -> bool:
+    """Detect mis-transcribed Gujarati script while session is Hindi (excluding explicit switches or transfer-confirm 'હા.')."""
+    if turn_lang_label != "Hindi" or not text:
+        return False
+    if guard.awaiting_transfer_confirm:
+        return False
+    if _detect_explicit_language_switch(text) is not None:
+        return False
+    return bool(re.search(r"[\u0A80-\u0AFF]", text))
+
+
 async def _transcribe_stt(
     audio_base64: str,
     mime_type: str = "audio/webm",
     guard: SessionGuard | None = None,
     predecoded_bytes: bytes | None = None,
+    session_lang_code: str = "en-IN",
+    session_lang_label: str = "English",
+    session_lang_locked: bool = False,
 ) -> tuple[str, str | None]:
     """Transcribe audio asynchronously via persistent Sarvam AI STT (saaras:v4, mode='codemix')."""
     client = _get_sarvam_async_client()
@@ -1111,11 +1169,17 @@ async def _transcribe_stt(
         clean_mime = (mime_type or "audio/webm").split(";")[0].strip()
         ext = "wav" if "wav" in clean_mime else "webm"
         filename = f"audio.{ext}"
+        stt_req_lang = _resolve_stt_language_code(
+            guard=guard,
+            session_lang_code=session_lang_code,
+            session_lang_label=session_lang_label,
+            session_lang_locked=session_lang_locked,
+        )
 
         resp = await asyncio.wait_for(
             client.speech_to_text.transcribe(
                 file=(filename, io.BytesIO(audio_bytes), clean_mime),
-                language_code="unknown",
+                language_code=stt_req_lang,
                 model="saaras:v4",
                 mode="codemix",
             ),
@@ -1123,7 +1187,7 @@ async def _transcribe_stt(
         )
         transcript = getattr(resp, "transcript", "") or (resp.get("transcript", "") if isinstance(resp, dict) else "")
         lang = getattr(resp, "language_code", None) or (resp.get("language_code") if isinstance(resp, dict) else None)
-        print(f"[SARVAM STT OK] bytes={len(audio_bytes)} lang={lang} transcript={transcript!r}", flush=True)
+        print(f"[SARVAM STT OK] req_lang={stt_req_lang} bytes={len(audio_bytes)} lang={lang} transcript={transcript!r}", flush=True)
         return (transcript or "").strip(), lang
     except Exception as exc:
         status_code = getattr(exc, "status_code", None)
@@ -1657,6 +1721,7 @@ def _build_trimmed_groq_messages(
             f"CIF_ID={cif_label} (NOT a bank account number) | "
             f"language={guard.preferred_language_label} ({guard.preferred_language}) locked={guard.language_locked} | "
             f"active_entity={json.dumps(guard.active_entity) if guard.active_entity else 'NONE'} | "
+            f"pending_fd={json.dumps(guard.pending_fd, ensure_ascii=False) if guard.pending_fd else 'NONE'} | "
             f"pending_tx={guard.pending_tx_action['action'] if guard.pending_tx_action else 'NONE'}"
             f"{acct_summary_str}"
         ),
@@ -1706,7 +1771,22 @@ def _format_tool_result_reply(
     is_gu = lang_code == "gu-IN" or lang_label == "Gujarati"
 
     if status == "PENDING_TRANSACTION_OTP":
+        action = str(tool_res.get("action") or "")
+        meta = tool_res.get("meta") if isinstance(tool_res.get("meta"), dict) else None
+        if action == "book_fixed_deposit" and meta and meta.get("amount") and meta.get("tenure_days") and meta.get("rate_percent") is not None:
+            return format_fd_otp_message(
+                amount=float(meta["amount"]),
+                tenure_days=int(meta["tenure_days"]),
+                rate_percent=float(meta["rate_percent"]),
+                account_name=str(meta.get("account_name") or "AU Savings"),
+                account_last4=str(meta.get("account_last4") or ""),
+                lang_code=lang_code,
+                lang_label=lang_label,
+                tenure_months=meta.get("tenure_months"),
+            )
         summary = str(tool_res.get("summary") or "your request")
+        if lang_label == "Hinglish":
+            return f"Ji, maine {summary} ke liye aapke registered mobile number par 6-digit Transaction OTP bhej diya hai. Kripya confirmation ke liye woh OTP batayein."
         if is_hi:
             return f"जी, मैंने {summary} के लिए आपके पंजीकृत मोबाइल नंबर पर 6 अंकों का ट्रांज़ैक्शन OTP भेज दिया है। कृपया पुष्टि के लिए वह OTP बताइए।"
         if is_mr:
@@ -1719,9 +1799,13 @@ def _format_tool_result_reply(
         bal_part = f" Updated balance: ₹{float(tool_res['updated_balance']):,.2f}." if "updated_balance" in tool_res else ""
         rate_part = f" Interest rate: {tool_res['rate_percent']}% p.a." if "rate_percent" in tool_res else ""
         if is_hi:
+            if tool_res.get("action") == "book_fixed_deposit" and lang_label == "Hindi":
+                hi_rate = f" ब्याज दर: {tool_res['rate_percent']}% सालाना।" if "rate_percent" in tool_res else ""
+                hi_bal = f" नया बैलेंस: ₹{float(tool_res['updated_balance']):,.2f}।" if "updated_balance" in tool_res else ""
+                return f"आपकी FD सफलतापूर्वक बुक हो गई है। संदर्भ संख्या {ref} है।{hi_rate}{hi_bal}"
             return f"आपका अनुरोध सफलतापूर्वक पूरा हो गया है। संदर्भ संख्या {ref} है।{rate_part}{bal_part}"
         return f"Your request has been completed. Reference ID {ref}.{rate_part}{bal_part}"
-    if status in {"REJECTED", "NO_OP", "ERROR", "DISAMBIGUATION_NEEDED"} and tool_res.get("message"):
+    if status in {"REJECTED", "NO_OP", "ERROR", "DISAMBIGUATION_NEEDED", "SLOTS_NEEDED"} and tool_res.get("message"):
         return str(tool_res["message"])
     return ""
 
@@ -2003,10 +2087,30 @@ def _execute_tool_inner(
                 norm_args["tenure_days"] = explicit_days
             elif "tenure_days" in norm_args:
                 raw_td = norm_args.get("tenure_days")
-                if isinstance(raw_td, str) and not raw_td.strip().isdigit():
-                    norm_args["tenure_days"] = parse_fd_tenure_to_days(raw_td) or 365
-                elif raw_td is not None:
-                    norm_args["tenure_days"] = int(parse_indian_amount(raw_td) or 365)
+                if name == "book_fixed_deposit":
+                    # Never default missing/invalid tenure to 365 days for new FD booking
+                    if raw_td is None or str(raw_td).strip() in ("", "0", "None"):
+                        norm_args.pop("tenure_days", None)
+                    elif isinstance(raw_td, str) and not raw_td.strip().isdigit():
+                        parsed_td = parse_fd_tenure_to_days(raw_td)
+                        if parsed_td is not None:
+                            norm_args["tenure_days"] = parsed_td
+                        else:
+                            norm_args.pop("tenure_days", None)
+                    else:
+                        parsed_td = int(parse_indian_amount(raw_td) or 0)
+                        if parsed_td > 0:
+                            norm_args["tenure_days"] = parsed_td
+                        else:
+                            norm_args.pop("tenure_days", None)
+                else:
+                    if isinstance(raw_td, str) and not raw_td.strip().isdigit():
+                        norm_args["tenure_days"] = parse_fd_tenure_to_days(raw_td) or 365
+                    elif raw_td is not None:
+                        norm_args["tenure_days"] = int(parse_indian_amount(raw_td) or 365)
+            if name == "book_fixed_deposit":
+                norm_args.setdefault("lang_code", guard.preferred_language)
+                norm_args.setdefault("lang_label", guard.preferred_language_label)
         if name == "freeze_account":
             raw_acc = str(norm_args.get("account_no") or "").strip()
             user_low = (guard.latest_user_text or "").lower()
@@ -2556,7 +2660,15 @@ async def websocket_call(websocket: WebSocket) -> None:
                     t_stt = time.perf_counter()
                     _, (user_text, stt_lang) = await asyncio.gather(
                         _safe_save_recording(),
-                        _transcribe_stt(audio_b64, audio_mime, guard=guard, predecoded_bytes=raw_bytes),
+                        _transcribe_stt(
+                            audio_b64,
+                            audio_mime,
+                            guard=guard,
+                            predecoded_bytes=raw_bytes,
+                            session_lang_code=session_lang_code,
+                            session_lang_label=session_lang_label,
+                            session_lang_locked=session_lang_locked,
+                        ),
                     )
                     stt_ms = (time.perf_counter() - t_stt) * 1000.0
                     if not (user_text or "").strip():
@@ -2668,6 +2780,14 @@ async def websocket_call(websocket: WebSocket) -> None:
                         escalation_gate_handled = True
                         skip_groq_reply = True
                         deterministic_fallback = tc_reply
+
+                # Defensive check: never reply in Gujarati when session language is Hindi and STT mis-transcribed Gujarati script
+                if (not escalation_gate_handled) and _is_unexpected_gujarati_in_hindi_mode(raw_user_text, turn_lang_label, guard):
+                    guard._audit("STT_SCRIPT_MISMATCH_HI", "Mis-transcribed Gujarati script ignored while locked to Hindi")
+                    use_tools = False
+                    escalation_gate_handled = True
+                    skip_groq_reply = True
+                    deterministic_fallback = _hindi_repeat_reply()
 
                 if (not escalation_gate_handled) and guard.is_goodbye_intent(user_text):
                     inactivity_warned = False
@@ -2813,6 +2933,26 @@ async def websocket_call(websocket: WebSocket) -> None:
                     use_tools = False
                     skip_groq_reply = True
                     deterministic_fallback = format_loan_rates_reply(user_text, turn_lang_code, turn_lang_label)
+
+                # Guard against calling Groq/RAG unnecessarily on new FD slot-filling turns when authenticated
+                _fd_draft_active = guard.can_lookup_personal_data() and guard.pending_tx_action is None and guard.pending_fd is not None
+                _fd_cancel_hit = _fd_draft_active and is_fd_cancel_intent(user_text)
+                _fd_unrelated_tx_hit = _fd_draft_active and (
+                    is_account_freeze_request(user_text)
+                    or bool(re.search(r"\bunblock\b|\bअनब्लॉक\b|\bअनलॉक\b|\bunlock\b|\btransfer\b|\bट्रांसफर\b|\bblock\s+(?:my\s+)?card\b|\bclose\s+(?:my\s+)?fd\b|\brenew\s+(?:my\s+)?fd\b|\bstop\s+cheque\b", low_user))
+                )
+                _fd_slot_hit = False
+                if guard.can_lookup_personal_data() and guard.pending_tx_action is None and not skip_groq_reply and not _fd_unrelated_tx_hit and not _fd_cancel_hit:
+                    if is_new_fd_booking_intent(user_text):
+                        _fd_slot_hit = True
+                    elif _fd_draft_active and not is_fd_scheme_question(user_text):
+                        _fd_has_yes = bool(guard.pending_fd and guard.pending_fd.get("suggested_account_id")) and SessionGuard.match_transfer_confirm_reply(user_text) == "YES"
+                        _fd_slot_hit = (
+                            extract_fd_tenure(user_text) is not None
+                            or extract_fd_amount(user_text) is not None
+                            or extract_fd_account_ref(user_text) is not None
+                            or _fd_has_yes
+                        )
 
                 # Proactive KB retrieval only when turn is NOT a trivial confirmation / auth / OTP / phone / CIF input
                 fd_rate_prefetched = False
@@ -3308,7 +3448,37 @@ async def websocket_call(websocket: WebSocket) -> None:
                         use_tools = False
                         skip_groq_reply = True
                         deterministic_fallback = format_balance_fd_readback(guard, user_text, turn_lang_code, turn_lang_label)
+                    elif guard.pending_tx_action is None and guard.pending_fd is not None and is_fd_cancel_intent(user_text):
+                        guard.clear_pending_fd()
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = (
+                            "ठीक है, मैंने FD बुकिंग की प्रक्रिया रद्द कर दी है। क्या मैं आपकी किसी और चीज़ में मदद कर सकती हूँ?"
+                            if turn_lang_label == "Hindi"
+                            else "Theek hai, maine FD booking request cancel kar di hai. Kya main aapki kisi aur cheez mein madad kar sakti hoon?"
+                            if turn_lang_label == "Hinglish"
+                            else "Okay, I have cancelled your Fixed Deposit booking request. How else can I help you?"
+                        )
+                    elif guard.pending_tx_action is None and guard.pending_fd is not None and is_fd_scheme_question(user_text) and not (is_new_fd_booking_intent(user_text) and extract_fd_tenure(user_text) is not None):
+                        # Preserve guard.pending_fd (including amount) across intermediate FD scheme/rate Q&A turns
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = format_fd_schemes_reply(guard, turn_lang_code, turn_lang_label)
+                    elif guard.pending_tx_action is None and _fd_slot_hit:
+                        # Deterministic conversational slot-filling for new FD booking (no implicit defaults)
+                        fd_res = resolve_fd_booking_turn(guard, user_text, turn_lang_code, turn_lang_label)
+                        pending_events.append(_guard_event(guard))
+                        use_tools = False
+                        skip_groq_reply = True
+                        deterministic_fallback = _format_tool_result_reply(
+                            fd_res.get("tool_result") or {},
+                            turn_lang_code,
+                            turn_lang_label,
+                        ) or str((fd_res.get("tool_result") or {}).get("message") or "")
                     elif guard.pending_tx_action is None and is_account_freeze_request(user_text):
+                        guard.clear_pending_fd()
                         # Deterministic live SQLite ACTIVE account disambiguation / single-account freeze staging
                         frz_res = resolve_account_freeze_turn(guard, user_text, turn_lang_code, turn_lang_label)
                         pending_events.append(_guard_event(guard))
@@ -3323,6 +3493,7 @@ async def websocket_call(websocket: WebSocket) -> None:
                         else:
                             deterministic_fallback = str(frz_res.get("reply") or "")
                     elif guard.pending_tx_action is None and re.search(r"\bunblock\b|\bअनब्लॉक\b|\bअनलॉक\b|\bunlock\b", low_user) and re.search(r"\b(\d{4})\b", user_text):
+                        guard.clear_pending_fd()
                         # Route explicit 4-digit unblock requests straight through Python guardrails & TX OTP staging (zero wrong-tool or missing-reason hallucinations)
                         target_4 = re.search(r"\b(\d{4})\b", user_text).group(1)
                         is_card_req = any(k in low_user for k in ("card", "debit", "credit", "कार्ड")) or target_4 in {"4455", "5566", "7788", "6712", "9999"}
@@ -3350,7 +3521,9 @@ async def websocket_call(websocket: WebSocket) -> None:
                         deterministic_fallback = _format_tool_result_reply(
                             {
                                 "status": "PENDING_TRANSACTION_OTP",
+                                "action": guard.pending_tx_action.get("action"),
                                 "summary": guard.pending_tx_action.get("summary") or "your request",
+                                "meta": guard.pending_tx_action.get("meta"),
                             },
                             turn_lang_code,
                             turn_lang_label,
@@ -3619,6 +3792,8 @@ async def websocket_call(websocket: WebSocket) -> None:
                     llm_ms = max(0.0, (time.perf_counter() - t_llm_start) * 1000.0 - db_ms)
 
                 reply_text = _enforce_consistent_script(reply_text, turn_lang_label)
+                if turn_lang_label == "Hindi" and re.search(r"[\u0A80-\u0AFF]", reply_text or ""):
+                    reply_text = _hindi_repeat_reply()
                 reply_text, fake_otp_blocked = _block_fake_otp_reply(reply_text, guard, turn_lang_code, turn_lang_label)
                 if fake_otp_blocked:
                     turn_outcome = "clarification_needed"
